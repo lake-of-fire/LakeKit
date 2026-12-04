@@ -1,9 +1,34 @@
 import Foundation
 import KeychainSwift
+import Security
+
+enum SessionCredentialRead<Value> {
+    case value(Value)
+    case missing
+    case unavailable(OSStatus)
+
+    func resolved() throws -> Value? {
+        switch self {
+        case .value(let value): return value
+        case .missing: return nil
+        case .unavailable(let status):
+            throw SessionCredentialStorageError.unavailable(status)
+        }
+    }
+}
+
+enum SessionCredentialStorageError: Error {
+    case unavailable(OSStatus)
+
+    var isTransientInteractionNotAllowed: Bool {
+        guard case .unavailable(let status) = self else { return false }
+        return status == errSecInteractionNotAllowed
+    }
+}
 
 struct SessionCredentialStore {
-    let data: (String) -> Data?
-    let string: (String) -> String?
+    let data: (String) -> SessionCredentialRead<Data>
+    let string: (String) -> SessionCredentialRead<String>
     let setData: (Data, String) -> Bool
     let setString: (String, String) -> Bool
     let delete: (String) -> Bool
@@ -15,16 +40,38 @@ struct SessionCredentialStore {
         setString: @escaping (String, String) -> Bool,
         delete: @escaping (String) -> Bool
     ) {
-        self.data = data
-        self.string = string
+        self.data = { data($0).map(SessionCredentialRead.value) ?? .missing }
+        self.string = { string($0).map(SessionCredentialRead.value) ?? .missing }
+        self.setData = setData
+        self.setString = setString
+        self.delete = delete
+    }
+
+    init(
+        readData: @escaping (String) -> SessionCredentialRead<Data>,
+        readString: @escaping (String) -> SessionCredentialRead<String>,
+        setData: @escaping (Data, String) -> Bool,
+        setString: @escaping (String, String) -> Bool,
+        delete: @escaping (String) -> Bool
+    ) {
+        data = readData
+        string = readString
         self.setData = setData
         self.setString = setString
         self.delete = delete
     }
 
     init(keychain: KeychainSwift) {
-        data = { keychain.getData($0) }
-        string = { keychain.get($0) }
+        data = {
+            if let value = keychain.getData($0) { return .value(value) }
+            let status = keychain.lastResultCode
+            return status == errSecItemNotFound ? .missing : .unavailable(status)
+        }
+        string = {
+            if let value = keychain.get($0) { return .value(value) }
+            let status = keychain.lastResultCode
+            return status == errSecItemNotFound ? .missing : .unavailable(status)
+        }
         setData = {
             keychain.set(
                 $0,
@@ -39,7 +86,10 @@ struct SessionCredentialStore {
                 withAccess: .accessibleAfterFirstUnlock
             )
         }
-        delete = { keychain.delete($0) }
+        delete = {
+            let deleted = keychain.delete($0)
+            return deleted || keychain.lastResultCode == errSecItemNotFound
+        }
     }
 }
 
@@ -124,21 +174,21 @@ struct SessionCredentialRepository {
         self.store = store
     }
 
-    func load() -> SessionCredentials? {
-        if let record = currentCanonicalRecord() {
+    func load() throws -> SessionCredentials? {
+        if let record = try currentCanonicalRecord() {
             guard record.credentials.recordID.isEmpty else { return record.credentials }
             return migrateToCanonical(record.credentials)
         }
 
-        if let data = store.data(Key.deprecatedCanonical) {
+        if let data = try store.data(Key.deprecatedCanonical).resolved() {
             if let credentials = decodeValidCredentials(data) {
                 return migrateToCanonical(credentials)
             }
-            _ = deleteIfPresent(Key.deprecatedCanonical, exists: true)
+            _ = store.delete(Key.deprecatedCanonical)
         }
 
-        let legacyAuthToken = store.string(Key.legacyAuthToken)
-        let legacyUserID = store.string(Key.legacyUserID).flatMap(Int.init)
+        let legacyAuthToken = try store.string(Key.legacyAuthToken).resolved()
+        let legacyUserID = try store.string(Key.legacyUserID).resolved().flatMap(Int.init)
         guard let legacyAuthToken,
               !legacyAuthToken.isEmpty,
               let legacyUserID,
@@ -159,7 +209,7 @@ struct SessionCredentialRepository {
     /// that a generated or deprecated identity was confirmed in the active slots.
     private func migrateToCanonical(_ credentials: SessionCredentials) -> SessionCredentials {
         if let written = persistCanonical(credentials),
-           let confirmed = currentCanonicalRecord()?.credentials,
+           let confirmed = (try? currentCanonicalRecord())?.credentials,
            confirmed == written {
             return confirmed
         }
@@ -175,7 +225,7 @@ struct SessionCredentialRepository {
     /// Revision is assigned by persistence, while the caller supplies record ID.
     func confirmedCredentials(matching credentials: SessionCredentials) -> SessionCredentials? {
         guard !credentials.recordID.isEmpty,
-              let confirmed = currentCanonicalRecord()?.credentials,
+              let confirmed = (try? currentCanonicalRecord())?.credentials,
               confirmed.recordID == credentials.recordID,
               confirmed.authToken == credentials.authToken,
               confirmed.userID == credentials.userID else { return nil }
@@ -192,19 +242,15 @@ struct SessionCredentialRepository {
     }
 
     func remove() -> Bool {
-        let currentRecord = currentCanonicalRecord()
+        let currentRecord: Record?
+        do { currentRecord = try currentCanonicalRecord() }
+        catch { return false }
         var removedSupersededSlots = true
         for slot in Slot.allCases where slot != currentRecord?.slot {
-            let removed = deleteIfPresent(
-                slot.key,
-                exists: store.data(slot.key) != nil
-            )
+            let removed = store.delete(slot.key)
             removedSupersededSlots = removed && removedSupersededSlots
         }
-        let removedDeprecatedCanonical = deleteIfPresent(
-            Key.deprecatedCanonical,
-            exists: store.data(Key.deprecatedCanonical) != nil
-        )
+        let removedDeprecatedCanonical = store.delete(Key.deprecatedCanonical)
         let removedLegacy = removeLegacyCredentials()
         guard removedSupersededSlots,
               removedDeprecatedCanonical,
@@ -214,15 +260,14 @@ struct SessionCredentialRepository {
             return false
         }
         guard let currentRecord else { return true }
-        return deleteIfPresent(
-            currentRecord.slot.key,
-            exists: store.data(currentRecord.slot.key) != nil
-        )
+        return store.delete(currentRecord.slot.key)
     }
 
     private func persistCanonical(_ credentials: SessionCredentials) -> SessionCredentials? {
         guard credentials.isValid else { return nil }
-        let currentRecord = currentCanonicalRecord()
+        let currentRecord: Record?
+        do { currentRecord = try currentCanonicalRecord() }
+        catch { return nil }
         let currentRevision = currentRecord?.credentials.revision ?? 0
         guard currentRevision < UInt64.max else { return nil }
         let revisedCredentials = SessionCredentials(
@@ -236,20 +281,18 @@ struct SessionCredentialRepository {
         }
         let destination = currentRecord?.slot.alternate ?? .primary
         guard store.setData(data, destination.key) else { return nil }
-        _ = deleteIfPresent(
-            Key.deprecatedCanonical,
-            exists: store.data(Key.deprecatedCanonical) != nil
-        )
+        _ = store.delete(Key.deprecatedCanonical)
         return revisedCredentials
     }
 
-    private func currentCanonicalRecord() -> Record? {
+    private func currentCanonicalRecord() throws -> Record? {
         var records = [Record]()
         records.reserveCapacity(Slot.allCases.count)
-        for slot in Slot.allCases {
-            guard let data = store.data(slot.key) else { continue }
+        let values = try Slot.allCases.map { ($0, try store.data($0.key).resolved()) }
+        for (slot, value) in values {
+            guard let data = value else { continue }
             guard let credentials = decodeValidCredentials(data) else {
-                _ = deleteIfPresent(slot.key, exists: true)
+                _ = store.delete(slot.key)
                 continue
             }
             records.append(Record(slot: slot, credentials: credentials))
@@ -273,20 +316,8 @@ struct SessionCredentialRepository {
     }
 
     private func removeLegacyCredentials() -> Bool {
-        let authTokenExists = store.string(Key.legacyAuthToken) != nil
-        let userIDExists = store.string(Key.legacyUserID) != nil
-        let removedAuthToken = deleteIfPresent(
-            Key.legacyAuthToken,
-            exists: authTokenExists
-        )
-        let removedUserID = deleteIfPresent(
-            Key.legacyUserID,
-            exists: userIDExists
-        )
+        let removedAuthToken = store.delete(Key.legacyAuthToken)
+        let removedUserID = store.delete(Key.legacyUserID)
         return removedAuthToken && removedUserID
-    }
-
-    private func deleteIfPresent(_ key: String, exists: Bool) -> Bool {
-        !exists || store.delete(key)
     }
 }
