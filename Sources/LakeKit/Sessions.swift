@@ -278,9 +278,9 @@ public class Session: ObservableObject {
                 setData: { storage.data[$1] = $0; return true },
                 setString: { storage.strings[$1] = $0; return true },
                 delete: {
-                    let removedData = storage.data.removeValue(forKey: $0)
-                    let removedString = storage.strings.removeValue(forKey: $0)
-                    return removedData != nil || removedString != nil
+                    storage.data[$0] = nil
+                    storage.strings[$0] = nil
+                    return true
                 }
             ),
             authenticationPresentationDelayNanoseconds:
@@ -313,12 +313,32 @@ public class Session: ObservableObject {
 
     @MainActor
     public func updateAuthenticationState() {
-        settleAuthenticationState()
+        settleAuthenticationState(preservingCurrentSessionOnTransientRead: true)
     }
 
-    private func settleAuthenticationState() {
-        let credentials = credentialRepository.load()
-        publishSettledAuthentication(credentials)
+    private func settleAuthenticationState(
+        preservingCurrentSessionOnTransientRead: Bool = false
+    ) {
+        let sessionBeforeRead = observedAccountSessionSnapshot
+        do {
+            publishSettledAuthentication(try credentialRepository.load())
+        } catch let error as SessionCredentialStorageError {
+            let hasConfirmedCurrentCredentials = accountAuthorization(
+                matching: sessionBeforeRead
+            )?.credentialRecordID != nil
+            if preservingCurrentSessionOnTransientRead,
+               error.isTransientInteractionNotAllowed,
+               sessionBeforeRead == observedAccountSessionSnapshot,
+               sessionBeforeRead.identity.authenticatedUserID != nil,
+               hasConfirmedCurrentCredentials {
+                // Keep the already-published account only when this exact session
+                // generation was confirmed before a transient Keychain lock error.
+                return
+            }
+            publishSettledAuthentication(nil)
+        } catch {
+            publishSettledAuthentication(nil)
+        }
     }
 
     private func publishSettledAuthentication(_ credentials: SessionCredentials?) {
