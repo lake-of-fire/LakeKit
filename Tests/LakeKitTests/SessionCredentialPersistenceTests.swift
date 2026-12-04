@@ -155,6 +155,21 @@ final class SessionCredentialPersistenceTests: XCTestCase {
             .signedOut
         )
     }
+
+    @MainActor
+    func testEphemeralSessionLogoutTreatsMissingCredentialKeysAsRemoved() {
+        let session = Session.ephemeralForTesting()
+        session.authenticated(authToken: "fixture-token", userID: 42)
+
+        XCTAssertTrue(session.logout())
+        XCTAssertFalse(session.isAuthenticated)
+        XCTAssertEqual(session.userID, -1)
+        XCTAssertEqual(session.accountSessionSnapshot.identity, .signedOut)
+        XCTAssertNil(AccountSessionAccess(session: session).authorization)
+
+        XCTAssertTrue(session.logout(), "Repeated logout should be idempotent")
+        XCTAssertEqual(session.accountSessionSnapshot.identity, .signedOut)
+    }
     #endif
 
     @MainActor

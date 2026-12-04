@@ -278,9 +278,9 @@ public class Session: ObservableObject {
                 setData: { storage.data[$1] = $0; return true },
                 setString: { storage.strings[$1] = $0; return true },
                 delete: {
-                    let removedData = storage.data.removeValue(forKey: $0)
-                    let removedString = storage.strings.removeValue(forKey: $0)
-                    return removedData != nil || removedString != nil
+                    storage.data[$0] = nil
+                    storage.strings[$0] = nil
+                    return true
                 }
             ),
             authenticationPresentationDelayNanoseconds:
