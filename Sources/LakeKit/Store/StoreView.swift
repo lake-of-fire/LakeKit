@@ -75,12 +75,10 @@ fileprivate struct StoreViewForSheet: View {
             .padding(.top, 10)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    HStack {
-                        Spacer()
-                        Button("Cancel", role: .cancel) {
-                            dismiss()
-                        }
+                    Button("Cancel", role: .cancel) {
+                        dismiss()
                     }
+                    .keyboardShortcut(.cancelAction)
                 }
             }
             .frame(minWidth: 500, idealWidth: 600, minHeight: 400, idealHeight: 760)
@@ -105,7 +103,15 @@ public struct StoreSheetModifier: ViewModifier {
                 }
                 .navigationViewStyle(.stack)
 #else
-                StoreViewForSheet(isPresented: $isPresented)
+                if #available(macOS 13, *) {
+                    NavigationStack {
+                        StoreViewForSheet(isPresented: $isPresented)
+                    }
+                } else {
+                    NavigationView {
+                        StoreViewForSheet(isPresented: $isPresented)
+                    }
+                }
 #endif
             }
     }
