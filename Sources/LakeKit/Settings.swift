@@ -8,7 +8,7 @@ public struct SettingsView<Content>: View where Content: View {
         TabView {
             tabItems
         }
-        .frame(idealWidth: 450, maxWidth: 550, minHeight: 250, idealHeight: 300)
+        .frame(minWidth: 460, idealWidth: 500, maxWidth: 560, minHeight: 380, idealHeight: 460)
     }
     
     public init(@ViewBuilder tabItems: () -> Content) {

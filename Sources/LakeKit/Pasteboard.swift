@@ -31,11 +31,16 @@ public struct Pasteboard {
 #elseif os(macOS)
         let pasteboard = NSPasteboard.general
         pasteboard.clearContents()
-        var writers: [NSPasteboardWriting] = [attributedString]
-        if let plainText = fallbackPlainText {
-            writers.append(plainText as NSString)
+        let item = NSPasteboardItem()
+        let plainText = fallbackPlainText ?? attributedString.string
+        item.setString(plainText, forType: .string)
+        let fullRange = NSRange(location: 0, length: attributedString.length)
+        if let data = try? attributedString.data(from: fullRange, documentAttributes: [.documentType: NSAttributedString.DocumentType.rtfd]) {
+            item.setData(data, forType: .rtfd)
+        } else if let data = try? attributedString.data(from: fullRange, documentAttributes: [.documentType: NSAttributedString.DocumentType.rtf]) {
+            item.setData(data, forType: .rtf)
         }
-        pasteboard.writeObjects(writers)
+        pasteboard.writeObjects([item])
 #endif
     }
     

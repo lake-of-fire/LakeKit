@@ -84,6 +84,7 @@ private struct FileDownloadExporterSheet: View {
     
     @State private var exporterDocument: TemporaryDownloadedFileDocument?
     @State private var downloadTask: Task<Void, Never>?
+    @State private var deferredDismissTask: Task<Void, Never>?
     @State private var isFileExporterPresented = false
     @State private var errorMessage: String?
     @State private var didComplete = false
@@ -116,6 +117,8 @@ private struct FileDownloadExporterSheet: View {
             } else {
                 $0
             }
+#elseif os(macOS)
+            $0.frame(minWidth: 280, idealWidth: 320, minHeight: 130)
 #else
             $0
 #endif
@@ -139,8 +142,20 @@ private struct FileDownloadExporterSheet: View {
                     finishAndDismiss()
                 }
                 .onChange(of: isFileExporterPresented) { presented in
-                    if !presented {
-                        finishAndDismiss()
+                    if presented {
+                        deferredDismissTask?.cancel()
+                        deferredDismissTask = nil
+                    } else if !didComplete {
+                        // SwiftUI flips `isPresented` to false as soon as the save panel
+                        // dismisses, before `fileExporter` finishes writing and invoking
+                        // its completion handler. Delay fallback cleanup so a normal save
+                        // is never raced, while cancellations that omit completion still dismiss.
+                        deferredDismissTask?.cancel()
+                        deferredDismissTask = Task { @MainActor in
+                            try? await Task.sleep(nanoseconds: 500_000_000)
+                            guard !Task.isCancelled, !didComplete, !isFileExporterPresented else { return }
+                            finishAndDismiss()
+                        }
                     }
                 }
         }
@@ -184,6 +199,8 @@ private struct FileDownloadExporterSheet: View {
     }
     
     private func cleanupIfNeeded() {
+        deferredDismissTask?.cancel()
+        deferredDismissTask = nil
         downloadTask?.cancel()
         downloadTask = nil
         exporterDocument?.cleanup()
