@@ -562,8 +562,142 @@ private struct IntroFeatureRowWidthPreferenceKey: PreferenceKey {
     }
 }
 
-private extension Notification.Name {
-    static let onboardingFullScreenIntroVideoReady = Notification.Name("ManabiReaderOnboardingIntroVideoReady")
+private struct OnboardingPresentationIDKey: EnvironmentKey {
+    static let defaultValue: UUID? = nil
+}
+
+public extension EnvironmentValues {
+    var onboardingPresentationID: UUID? {
+        get { self[OnboardingPresentationIDKey.self] }
+        set { self[OnboardingPresentationIDKey.self] = newValue }
+    }
+}
+
+private struct OnboardingIntroReadinessIDKey: EnvironmentKey {
+    static let defaultValue: UUID? = nil
+}
+
+public extension EnvironmentValues {
+    var onboardingIntroReadinessID: UUID? {
+        get { self[OnboardingIntroReadinessIDKey.self] }
+        set { self[OnboardingIntroReadinessIDKey.self] = newValue }
+    }
+}
+
+public enum OnboardingIntroReadinessNotification {
+    public static let name = Notification.Name("ManabiReaderOnboardingIntroVideoReady")
+}
+
+struct OnboardingIntroReadinessGate {
+    struct Selection: Equatable {
+        let presentationID: UUID
+        let cardID: String
+    }
+
+    struct Attempt: Equatable {
+        let selection: Selection
+        let notificationID = UUID()
+    }
+
+    private(set) var attempt: Attempt?
+    private(set) var isReleased = false
+
+    func attempt(for selection: Selection?) -> Attempt? {
+        guard attempt?.selection == selection else { return nil }
+        return attempt
+    }
+
+    mutating func updateSelection(_ selection: Selection?) {
+        guard attempt?.selection != selection else { return }
+        attempt = selection.map { Attempt(selection: $0) }
+        isReleased = false
+    }
+
+    mutating func receive(_ notification: Notification, for selection: Selection?) -> Bool {
+        guard let attempt = attempt(for: selection), !isReleased,
+              notification.name == OnboardingIntroReadinessNotification.name,
+              notification.object as? UUID == attempt.notificationID
+        else { return false }
+        isReleased = true
+        return true
+    }
+}
+
+struct OnboardingIntroRevealState: Equatable {
+    var visibleFeatureCount = 0
+    var isHeaderVisible = false
+    var isDescriptionVisible = false
+    var isPrimaryButtonVisible = false
+    var isPrimaryButtonGlowing = false
+    var titleShineCount = 0
+    var hasPlayedAnimation = false
+    private(set) var animationID: UUID?
+
+    mutating func revealImmediatelyIfNeeded(isReady: Bool, reduceMotion: Bool, featureCount: Int) -> Bool {
+        guard isReady, reduceMotion || featureCount == 0 else { return false }
+        animationID = nil
+        hasPlayedAnimation = true
+        visibleFeatureCount = featureCount
+        isHeaderVisible = true
+        isDescriptionVisible = true
+        isPrimaryButtonVisible = true
+        isPrimaryButtonGlowing = false
+        titleShineCount = 0
+        return true
+    }
+
+    mutating func beginAnimation() -> UUID {
+        let id = UUID()
+        animationID = id
+        hasPlayedAnimation = true
+        return id
+    }
+
+    mutating func retireAnimation() {
+        animationID = nil
+    }
+}
+
+private struct OnboardingIntroShineModifier: ViewModifier {
+    let reduceMotion: Bool
+    let count: Int
+
+    func body(content: Content) -> some View {
+        if reduceMotion {
+            content
+        } else {
+            content.changeEffect(.shine, value: count)
+        }
+    }
+}
+
+/// Reconcile one presentation's position when optional cards enter or leave.
+/// Prefer the nearest surviving prior page on a tie so removal cannot skip an
+/// intervening setup step. Reordering alone preserves the selected card.
+struct OnboardingCardSelection {
+    let id: String?
+    let isFinished: Bool
+
+    init(selectedID: String?, previousCardIDs: [String], cardIDs: [String]) {
+        let nextID: String?
+        if let selectedID, cardIDs.contains(selectedID) {
+            nextID = selectedID
+        } else if let selectedID, let previousIndex = previousCardIDs.firstIndex(of: selectedID) {
+            let survivingIDs = Set(cardIDs)
+            let nearest = previousCardIDs.indices
+                .filter { survivingIDs.contains(previousCardIDs[$0]) }
+                .min { lhs, rhs in
+                    let lhsDistance = abs(lhs - previousIndex)
+                    let rhsDistance = abs(rhs - previousIndex)
+                    return lhsDistance == rhsDistance ? lhs < rhs : lhsDistance < rhsDistance
+                }
+            nextID = nearest.map { previousCardIDs[$0] } ?? cardIDs.first
+        } else {
+            nextID = cardIDs.first
+        }
+        id = nextID
+        isFinished = nextID != nil && nextID == cardIDs.last
+    }
 }
 
 struct OnboardingCardsView<CardContent: View, RequiredActionContent: View>: View {
@@ -587,17 +721,13 @@ struct OnboardingCardsView<CardContent: View, RequiredActionContent: View>: View
     @State private var isConfirmingSkipPersonalization = false
     @State private var isPresentingWidgetSkipAlert = false
     @State private var introFeatureRowWidth: CGFloat = 0
-    @State private var isFullScreenIntroVideoReady = false
-    @State private var visibleIntroFeatureCount = 0
-    @State private var isIntroHeroHeaderVisible = false
-    @State private var isIntroDescriptionVisible = false
-    @State private var isIntroPrimaryButtonVisible = false
-    @State private var isIntroPrimaryButtonGlowing = false
-    @State private var introTitleShineCount = 0
-    @State private var hasPlayedFullScreenIntroAnimation = false
+    @State private var introReadiness = OnboardingIntroReadinessGate()
+    @State private var introReveal = OnboardingIntroRevealState()
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var introFeatureAnimationTask: Task<Void, Never>?
     @AppStorage("hasSeenOnboarding") private var hasSeenOnboarding = false
     @AppStorage("hasRespondedToOnboarding") private var hasRespondedToOnboarding = false
+    @Environment(\.onboardingPresentationID) private var presentationID
 
     private var currentCard: OnboardingCard? {
         guard let scrolledID = scrolledID else { return nil }
@@ -609,7 +739,25 @@ struct OnboardingCardsView<CardContent: View, RequiredActionContent: View>: View
     }
 
     private var isShowingFullScreenIntro: Bool {
-        currentCard?.isFullScreenIntro == true
+        currentFullScreenIntroID != nil
+    }
+
+    private var currentFullScreenIntroID: String? {
+        guard let currentCard, currentCard.isFullScreenIntro else { return nil }
+        return currentCard.id
+    }
+
+    private var introSelection: OnboardingIntroReadinessGate.Selection? {
+        guard let presentationID, let currentFullScreenIntroID else { return nil }
+        return .init(presentationID: presentationID, cardID: currentFullScreenIntroID)
+    }
+
+    private var currentIntroAttempt: OnboardingIntroReadinessGate.Attempt? {
+        introReadiness.attempt(for: introSelection)
+    }
+
+    private var isFullScreenIntroVideoReady: Bool {
+        currentIntroAttempt != nil && introReadiness.isReleased
     }
 
     private var shouldGateFullScreenIntro: Bool {
@@ -829,21 +977,23 @@ struct OnboardingCardsView<CardContent: View, RequiredActionContent: View>: View
     @ViewBuilder private var pagerContent: some View {
         ZStack {
             if isShowingFullScreenIntro, let currentCard {
-                if shouldGateFullScreenIntro {
+                if let attempt = currentIntroAttempt {
+                    // Keep the same player mounted from readiness through reveal.
                     cardContent(currentCard, $isFinished, true)
+                        .environment(\.onboardingIntroReadinessID, attempt.notificationID)
+                        .id(attempt.notificationID)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                         .ignoresSafeArea()
-                        .opacity(0)
-                        .allowsHitTesting(false)
+                        .opacity(isFullScreenIntroVideoReady ? 1 : 0)
+                        .allowsHitTesting(isFullScreenIntroVideoReady)
+                        .accessibilityHidden(!isFullScreenIntroVideoReady)
+                }
 
+                if shouldGateFullScreenIntro {
                     ProgressView()
                         .controlSize(.large)
                         .tint(.white)
                 } else {
-                    cardContent(currentCard, $isFinished, true)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .ignoresSafeArea()
-
                     GeometryReader { geometry in
                         let topBoundary = geometry.safeAreaInsets.top + 50
                         let bottomBoundary = geometry.safeAreaInsets.bottom + 176
@@ -873,7 +1023,7 @@ struct OnboardingCardsView<CardContent: View, RequiredActionContent: View>: View
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .onChange(of: scrolledID) { scrolledID in
-            isFinished = scrolledID == cards.last?.id
+            isFinished = scrolledID != nil && scrolledID == cards.last?.id
         }
     }
 
@@ -925,10 +1075,10 @@ struct OnboardingCardsView<CardContent: View, RequiredActionContent: View>: View
             .buttonStyle(.borderless)
             .tint(.white)
             .background(.black.opacity(0.34), in: Circle())
-            .opacity(isIntroDescriptionVisible ? 1 : 0)
-            .animation(.easeInOut(duration: 1.4), value: isIntroDescriptionVisible)
-            .accessibilityHidden(!isIntroDescriptionVisible)
-            .allowsHitTesting(isIntroDescriptionVisible)
+            .opacity(introReveal.isDescriptionVisible ? 1 : 0)
+            .animation(reduceMotion ? nil : .easeInOut(duration: 1.4), value: introReveal.isDescriptionVisible)
+            .accessibilityHidden(!introReveal.isDescriptionVisible)
+            .allowsHitTesting(introReveal.isDescriptionVisible)
             .padding(.leading, 16)
         }
         .frame(maxWidth: .infinity, minHeight: 34, alignment: .leading)
@@ -941,8 +1091,8 @@ struct OnboardingCardsView<CardContent: View, RequiredActionContent: View>: View
             VStack(alignment: .leading, spacing: 10) {
                 if let imageName = currentCard?.introHeroImageName {
                     introHeroIcon(imageName: imageName)
-                        .opacity(isIntroHeroHeaderVisible ? 1 : 0)
-                        .animation(.easeInOut(duration: 1.0), value: isIntroHeroHeaderVisible)
+                        .opacity(introReveal.isHeaderVisible ? 1 : 0)
+                        .animation(reduceMotion ? nil : .easeInOut(duration: 1.0), value: introReveal.isHeaderVisible)
                 }
 
                 Text(currentCard?.title ?? "")
@@ -952,7 +1102,7 @@ struct OnboardingCardsView<CardContent: View, RequiredActionContent: View>: View
                     .lineSpacing(-8)
                     .shadow(color: .black.opacity(1), radius: 26, y: 6)
                     .shadow(color: .black.opacity(0.72), radius: 6, y: 3)
-                    .changeEffect(.shine, value: introTitleShineCount)
+                    .modifier(OnboardingIntroShineModifier(reduceMotion: reduceMotion, count: introReveal.titleShineCount))
                     .background {
                         GeometryReader { geometry in
                             Color.clear.preference(
@@ -962,8 +1112,8 @@ struct OnboardingCardsView<CardContent: View, RequiredActionContent: View>: View
                         }
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .opacity(isIntroHeroHeaderVisible ? 1 : 0)
-                    .animation(.easeInOut(duration: 1.0), value: isIntroHeroHeaderVisible)
+                    .opacity(introReveal.isHeaderVisible ? 1 : 0)
+                    .animation(reduceMotion ? nil : .easeInOut(duration: 1.0), value: introReveal.isHeaderVisible)
             }
 
             if !(currentCard?.introFeatures ?? []).isEmpty {
@@ -978,7 +1128,7 @@ struct OnboardingCardsView<CardContent: View, RequiredActionContent: View>: View
     private var introFeatureList: some View {
         VStack(alignment: .leading, spacing: 14) {
             ForEach(Array(currentIntroFeatures.enumerated()), id: \.element.id) { index, feature in
-                if index < visibleIntroFeatureCount {
+                if index < introReveal.visibleFeatureCount {
                     HStack(alignment: .center, spacing: 12) {
                         introFeatureIcon(systemImage: feature.systemImage)
 
@@ -1007,16 +1157,16 @@ struct OnboardingCardsView<CardContent: View, RequiredActionContent: View>: View
                             row.background(.regularMaterial, in: Capsule())
                         }
                     }
-                    .transition(.movingParts.glare)
+                    .transition(reduceMotion ? .identity : .movingParts.glare)
                 }
             }
         }
         .environment(\.colorScheme, .dark)
-        .animation(.movingParts.easeInExponential(duration: 0.64), value: visibleIntroFeatureCount)
+        .animation(reduceMotion ? nil : .movingParts.easeInExponential(duration: 0.64), value: introReveal.visibleFeatureCount)
         .onPreferenceChange(IntroFeatureRowWidthPreferenceKey.self) { width in
             introFeatureRowWidth = min(width.rounded(.up), 560)
         }
-        .animation(.movingParts.easeInExponential(duration: 0.64), value: visibleIntroFeatureCount)
+        .animation(reduceMotion ? nil : .movingParts.easeInExponential(duration: 0.64), value: introReveal.visibleFeatureCount)
         .frame(maxWidth: 560, alignment: .leading)
     }
 
@@ -1060,7 +1210,7 @@ struct OnboardingCardsView<CardContent: View, RequiredActionContent: View>: View
     }
 
     private var shouldGlowPrimaryAction: Bool {
-        (isShowingFullScreenIntro && isIntroPrimaryButtonGlowing)
+        (isShowingFullScreenIntro && !reduceMotion && introReveal.isPrimaryButtonGlowing)
         || currentCard?.id == "premium"
     }
 
@@ -1071,7 +1221,7 @@ struct OnboardingCardsView<CardContent: View, RequiredActionContent: View>: View
     ) -> some View {
         OnboardingPrimaryButtons(
             currentCard: currentCard,
-            isFinishedOnboarding: scrolledID == cards.last?.id,
+            isFinishedOnboarding: scrolledID != nil && scrolledID == cards.last?.id,
             canAdvanceOnboarding: canAdvanceOnboarding,
             hasCompletedRequiredAction: hasCompletedRequiredAction,
             advanceOnboarding: advanceOnboarding,
@@ -1100,7 +1250,7 @@ struct OnboardingCardsView<CardContent: View, RequiredActionContent: View>: View
                 if isShowingFullScreenIntro,
                    let description = currentCard?.description,
                    !description.isEmpty,
-                   isIntroDescriptionVisible {
+                   introReveal.isDescriptionVisible {
                     Text(description)
                         .frame(maxWidth: 560, alignment: shouldCenterIntroDescription ? .center : .leading)
                         .padding(.horizontal, 8)
@@ -1111,16 +1261,16 @@ struct OnboardingCardsView<CardContent: View, RequiredActionContent: View>: View
                         .fixedSize(horizontal: false, vertical: true)
                         .shadow(color: .black.opacity(0.88), radius: 20, y: 5)
                         .shadow(color: .black.opacity(0.5), radius: 5, y: 2)
-                        .transition(introRevealTransition)
+                        .transition(reduceMotion ? .identity : introRevealTransition)
                 }
 
                 if isShowingFullScreenIntro {
                     primaryButtonsView(primaryActionTransition: .identity)
                         .compositingGroup()
-                        .opacity(isIntroPrimaryButtonVisible ? 1 : 0)
-                        .offset(y: isIntroPrimaryButtonVisible ? 0 : 15)
-                        .allowsHitTesting(isIntroPrimaryButtonVisible)
-                        .accessibilityHidden(!isIntroPrimaryButtonVisible)
+                        .opacity(introReveal.isPrimaryButtonVisible ? 1 : 0)
+                        .offset(y: introReveal.isPrimaryButtonVisible ? 0 : 15)
+                        .allowsHitTesting(introReveal.isPrimaryButtonVisible)
+                        .accessibilityHidden(!introReveal.isPrimaryButtonVisible)
                 } else {
                     primaryButtonsView(primaryActionTransition: .move(edge: .bottom).combined(with: .opacity))
                 }
@@ -1129,7 +1279,7 @@ struct OnboardingCardsView<CardContent: View, RequiredActionContent: View>: View
             .padding(.vertical, 10)
             .frame(maxWidth: .infinity)
             .background(alignment: .bottom) {
-                if isShowingFullScreenIntro && isIntroDescriptionVisible {
+                if isShowingFullScreenIntro && introReveal.isDescriptionVisible {
                     LinearGradient(
                         colors: [
                             .clear,
@@ -1145,11 +1295,11 @@ struct OnboardingCardsView<CardContent: View, RequiredActionContent: View>: View
                     .padding(.bottom, -80)
                     .ignoresSafeArea(.container, edges: .bottom)
                     .allowsHitTesting(false)
-                    .transition(.opacity)
+                    .transition(reduceMotion ? .identity : .opacity)
                 }
             }
-            .animation(.easeInOut(duration: 1.4), value: isIntroDescriptionVisible)
-            .animation(.easeInOut(duration: 1.4), value: isIntroPrimaryButtonVisible)
+            .animation(reduceMotion ? nil : .easeInOut(duration: 1.4), value: introReveal.isDescriptionVisible)
+            .animation(reduceMotion ? nil : .easeInOut(duration: 1.4), value: introReveal.isPrimaryButtonVisible)
         }
     }
     var body: some View {
@@ -1209,31 +1359,31 @@ struct OnboardingCardsView<CardContent: View, RequiredActionContent: View>: View
         }
         .onAppear {
             ensureInitialScrolledID()
+            updateIntroSelection()
+        }
+        .onChange(of: cards.map(\.id)) { [previousCardIDs = cards.map(\.id)] cardIDs in
+            reconcileCardSelection(previousCardIDs: previousCardIDs, cardIDs: cardIDs)
+        }
+        .onChange(of: introSelection) { _ in
+            updateIntroSelection()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: OnboardingIntroReadinessNotification.name)) { notification in
+            guard isPresentingSheet, introReadiness.receive(notification, for: introSelection) else { return }
             scheduleIntroFeatureAnimationIfNeeded()
         }
-        .onReceive(NotificationCenter.default.publisher(for: .onboardingFullScreenIntroVideoReady)) { _ in
-            isFullScreenIntroVideoReady = true
-            withAnimation(.easeInOut(duration: 1.0)) {
-                isIntroHeroHeaderVisible = true
-            }
+        .onChange(of: reduceMotion) { _ in
+            guard isShowingFullScreenIntro else { return }
             scheduleIntroFeatureAnimationIfNeeded()
         }
-        .onChange(of: currentCard?.id) { _ in
-            introFeatureAnimationTask?.cancel()
-            introFeatureAnimationTask = nil
-            hasPlayedFullScreenIntroAnimation = false
-            isIntroHeroHeaderVisible = !isShowingFullScreenIntro
-            isIntroDescriptionVisible = false
-            isIntroPrimaryButtonVisible = false
-            isIntroPrimaryButtonGlowing = false
-            introTitleShineCount = 0
-            visibleIntroFeatureCount = isShowingFullScreenIntro ? 0 : currentIntroFeatures.count
-            isFullScreenIntroVideoReady = !isShowingFullScreenIntro
+        .onChange(of: currentIntroFeatures.count) { _ in
+            guard isShowingFullScreenIntro else { return }
+            retireIntroFeatureAnimation()
             scheduleIntroFeatureAnimationIfNeeded()
         }
         .onDisappear {
-            introFeatureAnimationTask?.cancel()
-            introFeatureAnimationTask = nil
+            retireIntroFeatureAnimation()
+            introReadiness.updateSelection(nil)
+            introReveal = OnboardingIntroRevealState()
         }
         .sheet(item: $presentedRequiredActionCard, onDismiss: completePresentedRequiredAction) { card in
             requiredActionContent(card)
@@ -1277,38 +1427,64 @@ struct OnboardingCardsView<CardContent: View, RequiredActionContent: View>: View
     }
 
     private func ensureInitialScrolledID() {
-        if let scrolledID, cards.contains(where: { $0.id == scrolledID }) {
-            isFinished = scrolledID == cards.last?.id
-            return
-        }
+        let cardIDs = cards.map(\.id)
+        reconcileCardSelection(previousCardIDs: cardIDs, cardIDs: cardIDs)
+    }
 
-        scrolledID = cards.first?.id
-        isFinished = scrolledID == cards.last?.id
+    private func reconcileCardSelection(previousCardIDs: [String], cardIDs: [String]) {
+        let selection = OnboardingCardSelection(selectedID: scrolledID,
+            previousCardIDs: previousCardIDs, cardIDs: cardIDs)
+        if scrolledID != selection.id { scrolledID = selection.id }
+        isFinished = selection.isFinished
+    }
+
+    private func updateIntroSelection() {
+        let previousAttempt = introReadiness.attempt
+        introReadiness.updateSelection(introSelection)
+        if introReadiness.attempt != previousAttempt {
+            retireIntroFeatureAnimation()
+            introReveal = OnboardingIntroRevealState()
+        }
+        scheduleIntroFeatureAnimationIfNeeded()
+    }
+
+    private func retireIntroFeatureAnimation() {
+        introReveal.retireAnimation()
+        introFeatureAnimationTask?.cancel()
+        introFeatureAnimationTask = nil
     }
 
     private func scheduleIntroFeatureAnimationIfNeeded() {
         let featureCount = currentIntroFeatures.count
         guard isShowingFullScreenIntro else {
-            introFeatureAnimationTask?.cancel()
-            introFeatureAnimationTask = nil
-            visibleIntroFeatureCount = featureCount
-            isIntroHeroHeaderVisible = true
-            isIntroDescriptionVisible = false
-            isIntroPrimaryButtonVisible = true
-            isIntroPrimaryButtonGlowing = false
-            introTitleShineCount = 0
+            retireIntroFeatureAnimation()
+            introReveal.visibleFeatureCount = featureCount
+            introReveal.isHeaderVisible = true
+            introReveal.isDescriptionVisible = false
+            introReveal.isPrimaryButtonVisible = true
+            introReveal.isPrimaryButtonGlowing = false
+            introReveal.titleShineCount = 0
             return
         }
 
-        guard isFullScreenIntroVideoReady else {
-            introFeatureAnimationTask?.cancel()
-            introFeatureAnimationTask = nil
-            visibleIntroFeatureCount = 0
-            isIntroHeroHeaderVisible = false
-            isIntroDescriptionVisible = false
-            isIntroPrimaryButtonVisible = false
-            isIntroPrimaryButtonGlowing = false
-            introTitleShineCount = 0
+        let isReady = isFullScreenIntroVideoReady
+        if introReveal.revealImmediatelyIfNeeded(
+            isReady: isReady,
+            reduceMotion: reduceMotion,
+            featureCount: featureCount
+        ) {
+            retireIntroFeatureAnimation()
+            return
+        }
+
+        guard isReady, let attempt = currentIntroAttempt else {
+            retireIntroFeatureAnimation()
+            introReveal.visibleFeatureCount = 0
+            introReveal.isHeaderVisible = false
+            introReveal.isDescriptionVisible = false
+            introReveal.isPrimaryButtonVisible = false
+            introReveal.isPrimaryButtonGlowing = false
+            introReveal.titleShineCount = 0
             return
         }
 
@@ -1316,55 +1492,60 @@ struct OnboardingCardsView<CardContent: View, RequiredActionContent: View>: View
             return
         }
 
-        guard !hasPlayedFullScreenIntroAnimation else {
-            visibleIntroFeatureCount = currentIntroFeatures.count
-            isIntroHeroHeaderVisible = true
-            isIntroDescriptionVisible = true
-            isIntroPrimaryButtonVisible = true
+        guard !introReveal.hasPlayedAnimation else {
+            introReveal.visibleFeatureCount = currentIntroFeatures.count
+            introReveal.isHeaderVisible = true
+            introReveal.isDescriptionVisible = true
+            introReveal.isPrimaryButtonVisible = true
             return
         }
 
-        hasPlayedFullScreenIntroAnimation = true
-        visibleIntroFeatureCount = 0
-        if !isIntroHeroHeaderVisible {
+        let animationID = introReveal.beginAnimation()
+        let isCurrentReveal: @MainActor () -> Bool = {
+            !Task.isCancelled && isPresentingSheet && introReveal.animationID == animationID
+                && currentIntroAttempt == attempt && introReadiness.isReleased
+        }
+        introReveal.visibleFeatureCount = 0
+        if !introReveal.isHeaderVisible {
             withAnimation(.easeInOut(duration: 1.0)) {
-                isIntroHeroHeaderVisible = true
+                introReveal.isHeaderVisible = true
             }
         }
-        isIntroDescriptionVisible = false
-        isIntroPrimaryButtonVisible = false
-        isIntroPrimaryButtonGlowing = false
-        introTitleShineCount = 0
-        guard featureCount > 0 else { return }
+        introReveal.isDescriptionVisible = false
+        introReveal.isPrimaryButtonVisible = false
+        introReveal.isPrimaryButtonGlowing = false
+        introReveal.titleShineCount = 0
         introFeatureAnimationTask = Task { @MainActor in
             try? await Task.sleep(nanoseconds: 1_050_000_000)
-            guard !Task.isCancelled else { return }
-            introTitleShineCount += 1
+            guard isCurrentReveal() else { return }
+            introReveal.titleShineCount += 1
 
             try? await Task.sleep(nanoseconds: 450_000_000)
-            guard !Task.isCancelled else { return }
+            guard isCurrentReveal() else { return }
 
             for count in 1...featureCount {
                 withAnimation(.movingParts.easeInExponential(duration: 0.64)) {
-                    visibleIntroFeatureCount = count
+                    introReveal.visibleFeatureCount = count
                 }
 
                 if count < featureCount {
                     try? await Task.sleep(nanoseconds: 200_000_000)
-                    guard !Task.isCancelled else { return }
+                    guard isCurrentReveal() else { return }
                 }
             }
 
             try? await Task.sleep(nanoseconds: 800_000_000)
-            guard !Task.isCancelled else { return }
+            guard isCurrentReveal() else { return }
             withAnimation(.easeInOut(duration: 1.4)) {
-                isIntroDescriptionVisible = true
-                isIntroPrimaryButtonVisible = true
+                introReveal.isDescriptionVisible = true
+                introReveal.isPrimaryButtonVisible = true
             }
 
             try? await Task.sleep(nanoseconds: 2_400_000_000)
-            guard !Task.isCancelled else { return }
-            isIntroPrimaryButtonGlowing = true
+            guard isCurrentReveal() else { return }
+            introReveal.isPrimaryButtonGlowing = true
+            introReveal.retireAnimation()
+            introFeatureAnimationTask = nil
         }
     }
 
@@ -1449,6 +1630,7 @@ struct OnboardingCardsView<CardContent: View, RequiredActionContent: View>: View
     }
 
     private func finishOnboarding() {
+        guard isPresentingSheet else { return }
         hasSeenOnboarding = true
         hasRespondedToOnboarding = true
         isPresentingSheet = false
@@ -1507,7 +1689,7 @@ struct OnboardingView<CardContent: View, RequiredActionContent: View>: View {
     @AppStorage("hasRespondedToOnboarding") private var hasRespondedToOnboarding = false
 
     private var isShowingLastCard: Bool {
-        isFinished || selectedCardID == cards.last?.id
+        isFinished || (selectedCardID != nil && selectedCardID == cards.last?.id)
     }
 
     @ViewBuilder private var onboardingCardsView: some View {
@@ -1573,12 +1755,12 @@ struct OnboardingView<CardContent: View, RequiredActionContent: View>: View {
     }
 
     private func closeOnboardingIfSubscribedAfterStoreDismissal() {
-        guard hasPresentedStoreSheet, isShowingLastCard else { return }
+        guard isPresentingSheet, hasPresentedStoreSheet, isShowingLastCard else { return }
 
         Task { @MainActor in
             storeViewModel.refreshIsSubscribed(storeHelper: storeHelper)
             try? await Task.sleep(nanoseconds: 500_000_000)
-            guard hasPresentedStoreSheet, isShowingLastCard else { return }
+            guard isPresentingSheet, hasPresentedStoreSheet, isShowingLastCard else { return }
             guard storeViewModel.isSubscribed || storeViewModel.isSubscribedFromElsewhere || !AdsViewModel.shared.showAds else { return }
 
             hasSeenOnboarding = true
@@ -2048,10 +2230,56 @@ private struct OnboardingChromeButtonStyleModifier: ViewModifier {
     }
 }
 
+struct OnboardingPresentationLifetime {
+    private enum Kind: Equatable {
+        case automatic
+        case replay
+    }
+
+    private var kind: Kind?
+    private var lastDismissedReplayID: UUID?
+    private(set) var contentID = UUID()
+
+    var isAutomatic: Bool { kind == .automatic }
+    var isReplay: Bool { kind == .replay }
+
+    func owns(_ contentID: UUID) -> Bool {
+        kind != nil && self.contentID == contentID
+    }
+
+    func hasPendingReplay(_ requestID: UUID?) -> Bool {
+        requestID != nil && requestID != lastDismissedReplayID
+    }
+
+    func allowsAutomaticRefresh(replayRequestID: UUID?) -> Bool {
+        !isReplay && !hasPendingReplay(replayRequestID)
+    }
+
+    mutating func begin(replayRequestID: UUID? = nil) -> Bool {
+        guard kind == nil, replayRequestID == nil || hasPendingReplay(replayRequestID) else { return false }
+        kind = replayRequestID == nil ? .automatic : .replay
+        contentID = replayRequestID ?? UUID()
+        return true
+    }
+
+    /// The request binding can already hold a newer request when this sheet ends.
+    mutating func didDismiss(replayRequestID: UUID?) -> Bool {
+        let consumesRequest = isReplay && replayRequestID == contentID
+        if isReplay { lastDismissedReplayID = contentID }
+        kind = nil
+        return consumesRequest
+    }
+}
+
 public struct OnboardingSheet<CardContent: View, RequiredActionContent: View>: ViewModifier {
+#if os(iOS)
+    @Environment(\.onboardingPresentationSceneObserver) private var presentationSceneObserver
+#endif
+
     let isActive: Bool
     @Binding var isPresentingStoreSheet: Bool
     let cards: [OnboardingCard]
+    @Binding var replayRequestID: UUID?
     let onRequiredAction: (OnboardingCard, @escaping () -> Void) -> Void
     let onSkipOptionalAction: (OnboardingCard, @escaping () -> Void) -> Void
     let onPrimaryAction: (OnboardingCard, @escaping () -> Void) -> Void
@@ -2062,25 +2290,61 @@ public struct OnboardingSheet<CardContent: View, RequiredActionContent: View>: V
     @AppStorage("hasRespondedToOnboarding") var hasRespondedToOnboarding = false
     @AppStorage("darkModeSetting") private var darkModeSetting = "system"
     @State private var isPresented = false
+    @State private var presentation = OnboardingPresentationLifetime()
+    @State private var refreshTask: Task<Void, Never>?
     @State private var isFinished = false
     @State private var didSkipOnboardingThisSession = false
     @State private var isPresentingOnboardingStoreSheet = false
     @ViewBuilder
     private var onboardingPresentationContent: some View {
+        let contentID = presentation.contentID
+        let storeSheet = presentationBinding($isPresentingOnboardingStoreSheet, contentID: contentID)
         OnboardingView(
             cards: cards,
-            isPresentingSheet: $isPresented,
-            isFinished: $isFinished,
-            isPresentingStoreSheet: $isPresentingOnboardingStoreSheet,
-            onSkipOnboarding: skipOnboarding,
-            onRequiredAction: onRequiredAction,
-            onSkipOptionalAction: onSkipOptionalAction,
-            onPrimaryAction: onPrimaryAction,
+            isPresentingSheet: presentationBinding($isPresented, contentID: contentID),
+            isFinished: presentationBinding($isFinished, contentID: contentID),
+            isPresentingStoreSheet: storeSheet,
+            onSkipOnboarding: {
+                guard ownsPresentedContent(contentID) else { return }
+                skipOnboarding()
+            },
+            onRequiredAction: presentationAction(onRequiredAction, contentID: contentID),
+            onSkipOptionalAction: presentationAction(onSkipOptionalAction, contentID: contentID),
+            onPrimaryAction: presentationAction(onPrimaryAction, contentID: contentID),
             requiredActionContent: requiredActionContent,
             cardContent: cardContent
         )
+        .id(contentID)
+        .environment(\.onboardingPresentationID, contentID)
         .preferredColorScheme(preferredColorScheme)
-        .storeSheet(isPresented: $isPresentingOnboardingStoreSheet)
+        .storeSheet(isPresented: storeSheet)
+    }
+
+    private func ownsPresentedContent(_ contentID: UUID) -> Bool {
+        isPresented && presentation.owns(contentID)
+    }
+
+    private func presentationBinding(_ binding: Binding<Bool>, contentID: UUID) -> Binding<Bool> {
+        Binding(
+            get: { ownsPresentedContent(contentID) && binding.wrappedValue },
+            set: { value, transaction in
+                guard ownsPresentedContent(contentID) else { return }
+                binding.transaction(transaction).wrappedValue = value
+            }
+        )
+    }
+
+    private func presentationAction(
+        _ action: @escaping (OnboardingCard, @escaping () -> Void) -> Void,
+        contentID: UUID
+    ) -> (OnboardingCard, @escaping () -> Void) -> Void {
+        { card, complete in
+            guard ownsPresentedContent(contentID) else { return }
+            action(card) {
+                guard ownsPresentedContent(contentID) else { return }
+                complete()
+            }
+        }
     }
 
     private var preferredColorScheme: ColorScheme? {
@@ -2112,18 +2376,30 @@ public struct OnboardingSheet<CardContent: View, RequiredActionContent: View>: V
     public func body(content: Content) -> some View {
         presentedContent(content)
             .onAppear {
+                if presentation.hasPendingReplay(replayRequestID) {
+                    presentReplayIfPossible()
+                } else {
+                    refresh()
+                }
+            }
+            .onChange(of: replayRequestID) { requestID in
+                if requestID == nil {
+                    if presentation.isReplay { isPresented = false }
+                } else {
+                    presentReplayIfPossible()
+                }
+            }
+            .onChange(of: isActive) { _ in
+                cancelRefresh()
+            }
+            .onChange(of: hasSeenOnboarding) { _ in
                 refresh()
             }
-            .onChange(of: hasSeenOnboarding) { hasSeenOnboarding in
-                refresh(hasSeenOnboarding: hasSeenOnboarding)
+            .onChange(of: hasRespondedToOnboarding) { _ in
+                refresh()
             }
-            .onChange(of: hasRespondedToOnboarding) { hasRespondedToOnboarding in
-                refresh(hasRespondedToOnboarding: hasRespondedToOnboarding)
-            }
-            .onChange(of: isPresented) { isPresented in
-                if !isPresented && !hasRespondedToOnboarding {
-                    hasSeenOnboarding = true
-                }
+            .onDisappear {
+                cancelRefresh()
             }
             .onChange(of: isPresentingOnboardingStoreSheet) { isPresentingOnboardingStoreSheet in
             }
@@ -2145,12 +2421,13 @@ public struct OnboardingSheet<CardContent: View, RequiredActionContent: View>: V
                 .accessibilityHidden(shouldBlankUnderlyingContent)
                 .allowsHitTesting(!shouldBlankUnderlyingContent)
         }
-            .fullScreenCover(isPresented: $isPresented) {
+            .fullScreenCover(isPresented: $isPresented, onDismiss: presentationDidDismiss) {
                 onboardingPresentationContent
                     .interactiveDismissDisabled()
-                    .onAppear {
-                    }
-                    .onDisappear {
+                    .background {
+                        OnboardingPresentationSceneProbe(observer: presentationSceneObserver)
+                            .allowsHitTesting(false)
+                            .accessibilityHidden(true)
                     }
             }
 #elseif os(macOS)
@@ -2165,7 +2442,7 @@ public struct OnboardingSheet<CardContent: View, RequiredActionContent: View>: V
                 .accessibilityHidden(shouldBlankUnderlyingContent)
                 .allowsHitTesting(!shouldBlankUnderlyingContent)
         }
-            .sheet(isPresented: $isPresented) {
+            .sheet(isPresented: $isPresented, onDismiss: presentationDidDismiss) {
                 onboardingPresentationContent
                     .frame(idealWidth: 450, idealHeight: 600)
                     .onAppear {
@@ -2178,11 +2455,17 @@ public struct OnboardingSheet<CardContent: View, RequiredActionContent: View>: V
 #endif
         }
     
-    private func refresh(hasRespondedToOnboarding: Bool? = nil, hasSeenOnboarding: Bool? = nil) {
-        let hasRespondedToOnboarding = hasRespondedToOnboarding ?? self.hasRespondedToOnboarding
-        let hasSeenOnboarding = hasSeenOnboarding ?? self.hasSeenOnboarding
-        Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 250_000_000)
+    private func refresh() {
+        cancelRefresh()
+        guard presentation.allowsAutomaticRefresh(replayRequestID: replayRequestID) else { return }
+        refreshTask = Task { @MainActor in
+            do {
+                try await Task.sleep(nanoseconds: 250_000_000)
+            } catch {
+                return
+            }
+            guard !Task.isCancelled,
+                  presentation.allowsAutomaticRefresh(replayRequestID: replayRequestID) else { return }
             guard isActive || isPresentingOnboardingStoreSheet else {
                 didSkipOnboardingThisSession = false
                 if !isPresentingOnboardingStoreSheet {
@@ -2190,11 +2473,48 @@ public struct OnboardingSheet<CardContent: View, RequiredActionContent: View>: V
                 }
                 return
             }
-            isPresented = !(hasRespondedToOnboarding || hasSeenOnboarding)
+            let shouldPresent = !(hasRespondedToOnboarding || hasSeenOnboarding)
+            if shouldPresent && !isPresented {
+                guard presentation.begin() else { return }
+                isFinished = false
+            }
+            isPresented = shouldPresent
+        }
+    }
+
+    private func cancelRefresh() {
+        refreshTask?.cancel()
+        refreshTask = nil
+    }
+
+    private func presentReplayIfPossible() {
+        guard let replayRequestID, presentation.hasPendingReplay(replayRequestID) else { return }
+        cancelRefresh()
+        guard presentation.begin(replayRequestID: replayRequestID) else { return }
+        isFinished = false
+        isPresentingOnboardingStoreSheet = false
+        isPresented = true
+    }
+
+    private func presentationDidDismiss() {
+        guard !isPresented, presentation.isAutomatic || presentation.isReplay else { return }
+        let wasReplay = presentation.isReplay
+        isPresentingOnboardingStoreSheet = false
+        if presentation.isAutomatic && !hasRespondedToOnboarding {
+            hasSeenOnboarding = true
+        }
+        if presentation.didDismiss(replayRequestID: replayRequestID) {
+            replayRequestID = nil
+        }
+        if presentation.hasPendingReplay(replayRequestID) {
+            presentReplayIfPossible()
+        } else if wasReplay && isActive {
+            refresh()
         }
     }
 
     private func skipOnboarding() {
+        cancelRefresh()
         didSkipOnboardingThisSession = true
         hasSeenOnboarding = true
         hasRespondedToOnboarding = true
@@ -2203,10 +2523,13 @@ public struct OnboardingSheet<CardContent: View, RequiredActionContent: View>: V
 }
 
 public extension View {
+    /// A fresh replay request explicitly presents onboarding. Dismissal consumes
+    /// the matching request; `isActive` governs automatic presentation.
     func onboardingSheet(
         isActive: Bool,
         isPresentingStoreSheet: Binding<Bool> = .constant(false),
         cards: [OnboardingCard],
+        replayRequestID: Binding<UUID?> = .constant(nil),
         onRequiredAction: @escaping (OnboardingCard, @escaping () -> Void) -> Void,
         onSkipOptionalAction: @escaping (OnboardingCard, @escaping () -> Void) -> Void = { _, complete in complete() },
         onPrimaryAction: @escaping (OnboardingCard, @escaping () -> Void) -> Void = { _, complete in complete() },
@@ -2218,6 +2541,7 @@ public extension View {
                 isActive: isActive,
                 isPresentingStoreSheet: isPresentingStoreSheet,
                 cards: cards,
+                replayRequestID: replayRequestID,
                 onRequiredAction: onRequiredAction,
                 onSkipOptionalAction: onSkipOptionalAction,
                 onPrimaryAction: onPrimaryAction,
@@ -2231,12 +2555,14 @@ public extension View {
         isActive: Bool,
         isPresentingStoreSheet: Binding<Bool> = .constant(false),
         cards: [OnboardingCard],
+        replayRequestID: Binding<UUID?> = .constant(nil),
         cardContent: @escaping (OnboardingCard, Binding<Bool>, Bool) -> some View
     ) -> some View {
         onboardingSheet(
             isActive: isActive,
             isPresentingStoreSheet: isPresentingStoreSheet,
             cards: cards,
+            replayRequestID: replayRequestID,
             onRequiredAction: { _, complete in complete() },
             onSkipOptionalAction: { _, complete in complete() },
             onPrimaryAction: { _, complete in complete() },
