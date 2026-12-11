@@ -18,4 +18,32 @@ final class BackgroundWorkerTests: XCTestCase {
         worker.stop()
         worker.stop()
     }
+
+    func testRestartRetiresTheOriginalThreadAndKeepsReplacementAlive() {
+        let worker = BackgroundWorker()
+        defer { worker.stop() }
+        let started = expectation(description: "first thread started")
+        let replaced = expectation(description: "replacement started")
+        let lock = NSLock()
+        var threads: [Thread] = []
+        worker.start {
+            lock.withLock { threads.append(Thread.current) }
+            started.fulfill()
+        }
+        wait(for: [started], timeout: 2)
+        worker.start {
+            lock.withLock { threads.append(Thread.current) }
+            replaced.fulfill()
+        }
+        wait(for: [replaced], timeout: 2)
+        let captured = lock.withLock { threads }
+        guard captured.count == 2 else { return XCTFail("Expected two distinct workers") }
+        XCTAssertFalse(captured[0] === captured[1])
+        XCTAssertFalse(captured[1].isCancelled)
+        worker.stop()
+        let stopped = XCTNSPredicateExpectation(
+            predicate: NSPredicate { _, _ in captured.allSatisfy { $0.isFinished } }, object: nil
+        )
+        wait(for: [stopped], timeout: 3)
+    }
 }

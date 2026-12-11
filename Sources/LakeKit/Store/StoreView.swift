@@ -517,13 +517,14 @@ public struct StoreView: View {
                 .foregroundColor(.primary)
                 .multilineTextAlignment(.center)
                 .fixedSize(horizontal: false, vertical: true)
-            if let notice = storeViewModel.purchaseEnvironmentNotice {
+            if let notice = storeViewModel.purchaseEnvironmentNotice, !notice.isEmpty {
                 Text(notice)
                     .foregroundColor(.red)
                     .font(.callout)
                     .multilineTextAlignment(.center)
                     .fixedSize(horizontal: false, vertical: true)
                     .padding(.horizontal, secondaryHorizontalPadding)
+                    .accessibilityIdentifier("purchase-environment-notice")
             }
             Text(storeViewModel.subheadline)
                 .foregroundColor(.secondary)
@@ -531,16 +532,6 @@ public struct StoreView: View {
                 .multilineTextAlignment(.center)
                 .fixedSize(horizontal: false, vertical: true)
                 .padding(.horizontal, secondaryHorizontalPadding)
-            if let notice = storeViewModel.purchaseEnvironmentNotice, !notice.isEmpty {
-                Text(notice)
-                    .font(.callout)
-                    .foregroundColor(.secondary)
-                    .multilineTextAlignment(.center)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .padding(.horizontal, secondaryHorizontalPadding)
-                    .padding(.top, 8)
-                    .accessibilityIdentifier("purchase-environment-notice")
-            }
         }
         .padding(.horizontal)
     }
