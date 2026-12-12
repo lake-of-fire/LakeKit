@@ -155,6 +155,21 @@ final class SessionCredentialPersistenceTests: XCTestCase {
             .signedOut
         )
     }
+
+    @MainActor
+    func testEphemeralSessionLogoutTreatsMissingCredentialKeysAsRemoved() {
+        let session = Session.ephemeralForTesting()
+        session.authenticated(authToken: "fixture-token", userID: 42)
+
+        XCTAssertTrue(session.logout())
+        XCTAssertFalse(session.isAuthenticated)
+        XCTAssertEqual(session.userID, -1)
+        XCTAssertEqual(session.accountSessionSnapshot.identity, .signedOut)
+        XCTAssertNil(AccountSessionAccess(session: session).authorization)
+
+        XCTAssertTrue(session.logout(), "Repeated logout should be idempotent")
+        XCTAssertEqual(session.accountSessionSnapshot.identity, .signedOut)
+    }
     #endif
 
     @MainActor
@@ -336,6 +351,111 @@ final class SessionCredentialPersistenceTests: XCTestCase {
             access.authorization(ifCurrent: secondSnapshot)?.authToken,
             "second-token"
         )
+    }
+
+    @MainActor
+    func testInteractionNotAllowedReadRetainsConfirmedCredentialsInSameGeneration() {
+        let store = InMemoryCredentialStore()
+        let session = makeSession(using: store)
+        session.authenticated(authToken: "first-token", userID: 42)
+        session.authenticated(authToken: "current-token", userID: 7)
+        let snapshot = session.accountSessionSnapshot
+        let records = store.dataValues
+        for key in CredentialKeys.canonicalSlots {
+            store.readStatusOverrides[key] = errSecInteractionNotAllowed
+        }
+
+        session.updateAuthenticationState()
+
+        XCTAssertEqual(session.accountSessionSnapshot, snapshot)
+        XCTAssertTrue(session.isAuthenticated)
+        XCTAssertEqual(session.userID, 7)
+        XCTAssertEqual(AccountSessionAccess(session: session).authorization?.authToken, "current-token")
+        XCTAssertEqual(store.dataValues, records)
+    }
+
+    @MainActor
+    func testOtherKeychainFailureDoesNotRetainConfirmedCredentials() {
+        let store = InMemoryCredentialStore()
+        let session = makeSession(using: store)
+        session.authenticated(authToken: "current-token", userID: 7)
+        for key in CredentialKeys.canonicalSlots {
+            store.readStatusOverrides[key] = errSecAuthFailed
+        }
+
+        session.updateAuthenticationState()
+
+        XCTAssertFalse(session.isAuthenticated)
+        XCTAssertEqual(session.userID, -1)
+        XCTAssertEqual(session.accountSessionSnapshot.identity, .signedOut)
+        XCTAssertNil(AccountSessionAccess(session: session).authorization)
+    }
+
+    @MainActor
+    func testDefinitiveCredentialAbsenceDoesNotRetainConfirmedCredentials() {
+        let store = InMemoryCredentialStore()
+        let session = makeSession(using: store)
+        session.authenticated(authToken: "current-token", userID: 7)
+        store.dataValues.removeAll()
+        store.stringValues.removeAll()
+
+        session.updateAuthenticationState()
+
+        XCTAssertFalse(session.isAuthenticated)
+        XCTAssertEqual(session.userID, -1)
+        XCTAssertEqual(session.accountSessionSnapshot.identity, .signedOut)
+        XCTAssertNil(AccountSessionAccess(session: session).authorization)
+    }
+
+    @MainActor
+    func testTransientReadDuringAccountSwitchDoesNotRestorePreviousGeneration() {
+        let store = InMemoryCredentialStore()
+        let session = makeSession(using: store)
+        session.authenticated(authToken: "previous-token", userID: 42)
+        let previousSnapshot = session.accountSessionSnapshot
+        for key in CredentialKeys.canonicalSlots {
+            store.readStatusOverrides[key] = errSecInteractionNotAllowed
+        }
+
+        session.authenticated(authToken: "requested-token", userID: 99)
+
+        XCTAssertGreaterThan(session.accountSessionSnapshot.generation, previousSnapshot.generation)
+        XCTAssertEqual(session.accountSessionSnapshot.identity, .signedOut)
+        XCTAssertFalse(session.isAuthenticated)
+        XCTAssertEqual(session.userID, -1)
+        XCTAssertNil(AccountSessionAccess(session: session).authorization)
+    }
+
+    @MainActor
+    func testExplicitLogoutDoesNotUseTransientReadFallback() {
+        let store = InMemoryCredentialStore()
+        let session = makeSession(using: store)
+        session.authenticated(authToken: "current-token", userID: 7)
+        let records = store.dataValues
+        for key in CredentialKeys.canonicalSlots {
+            store.readStatusOverrides[key] = errSecInteractionNotAllowed
+        }
+
+        XCTAssertFalse(session.logout(), "The unreadable Keychain was not confirmed cleared")
+
+        XCTAssertFalse(session.isAuthenticated)
+        XCTAssertEqual(session.userID, -1)
+        XCTAssertEqual(session.accountSessionSnapshot.identity, .signedOut)
+        XCTAssertNil(AccountSessionAccess(session: session).authorization)
+        XCTAssertEqual(store.dataValues, records, "An unreadable Keychain must not be partially deleted")
+    }
+
+    func testKeychainReadStatusSeparatesMissingFromInteractionNotAllowed() throws {
+        let keychain = CredentialStatusKeychain()
+        let store = SessionCredentialStore(keychain: keychain)
+        keychain.readStatus = errSecInteractionNotAllowed
+
+        XCTAssertThrowsError(try store.data("fixture").resolved())
+        XCTAssertThrowsError(try store.string("fixture").resolved())
+
+        keychain.readStatus = errSecItemNotFound
+        XCTAssertNil(try store.data("fixture").resolved())
+        XCTAssertNil(try store.string("fixture").resolved())
     }
 
     @MainActor
@@ -653,16 +773,21 @@ final class InMemoryCredentialStore {
     var hiddenReadKeys = Set<String>()
     var writtenReadbackOverride: Data?
     var readbackOverrides = [String: Data]()
+    var readStatusOverrides = [String: OSStatus]()
     var failingDeleteKeys = Set<String>()
 
     var credentialStore: SessionCredentialStore {
         SessionCredentialStore(
-            data: { [self] key in
-                guard !hiddenReadKeys.contains(key) else { return nil }
-                return readbackOverrides[key] ?? dataValues[key]
+            readData: { [self] key in
+                if let status = readStatusOverrides[key] { return .unavailable(status) }
+                guard !hiddenReadKeys.contains(key) else { return .missing }
+                guard let value = readbackOverrides[key] ?? dataValues[key] else { return .missing }
+                return .value(value)
             },
-            string: { [self] key in
-                stringValues[key]
+            readString: { [self] key in
+                if let status = readStatusOverrides[key] { return .unavailable(status) }
+                guard let value = stringValues[key] else { return .missing }
+                return .value(value)
             },
             setData: { [self] data, key in
                 if failNextDataWrite || failDataWrites {
@@ -709,5 +834,21 @@ final class InMemoryCredentialStore {
     var latestCanonicalRecord: StoredCredentialFixture? {
         guard let key = latestCanonicalKey else { return nil }
         return canonicalRecords[key]
+    }
+}
+
+private final class CredentialStatusKeychain: KeychainSwift {
+    var readStatus: OSStatus = errSecItemNotFound
+    var deleteStatus: OSStatus = errSecItemNotFound
+    var readValue: Data?
+
+    override func getData(_ key: String, asReference: Bool = false) -> Data? {
+        lastResultCode = readStatus
+        return readStatus == errSecSuccess ? readValue : nil
+    }
+
+    override func delete(_ key: String) -> Bool {
+        lastResultCode = deleteStatus
+        return deleteStatus == errSecSuccess
     }
 }
