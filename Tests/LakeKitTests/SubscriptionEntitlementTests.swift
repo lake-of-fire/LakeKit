@@ -395,7 +395,10 @@ final class SubscriptionEntitlementTests: XCTestCase {
     @MainActor
     func testAccountObservationRetiresExternalGrantWithoutAnyMountedView() async {
         await withModel { model in
-            let session = Session.ephemeralForTesting()
+            let session = Session(
+                credentialStore: InMemoryCredentialStore().credentialStore,
+                authenticationPresentationDelayNanoseconds: 0
+            )
             session.authenticated(authToken: "premium-fixture", userID: 42)
             let granted = EntitlementTestGate<Void>()
             let signedOutChecked = EntitlementTestGate<Void>()
