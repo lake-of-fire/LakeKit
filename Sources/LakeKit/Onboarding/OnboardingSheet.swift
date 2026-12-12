@@ -2279,6 +2279,7 @@ public struct OnboardingSheet<CardContent: View, RequiredActionContent: View>: V
     let isActive: Bool
     @Binding var isPresentingStoreSheet: Bool
     let cards: [OnboardingCard]
+    let onInitialPresentationResolved: @MainActor (Bool) -> Void
     @Binding var replayRequestID: UUID?
     let onRequiredAction: (OnboardingCard, @escaping () -> Void) -> Void
     let onSkipOptionalAction: (OnboardingCard, @escaping () -> Void) -> Void
@@ -2289,6 +2290,7 @@ public struct OnboardingSheet<CardContent: View, RequiredActionContent: View>: V
     @AppStorage("hasSeenOnboarding") var hasSeenOnboarding = false
     @AppStorage("hasRespondedToOnboarding") var hasRespondedToOnboarding = false
     @AppStorage("darkModeSetting") private var darkModeSetting = "system"
+    @State private var didResolveInitialPresentation = false
     @State private var isPresented = false
     @State private var presentation = OnboardingPresentationLifetime()
     @State private var refreshTask: Task<Void, Never>?
@@ -2315,6 +2317,10 @@ public struct OnboardingSheet<CardContent: View, RequiredActionContent: View>: V
             cardContent: cardContent
         )
         .id(contentID)
+        .onAppear {
+            guard ownsPresentedContent(contentID), presentation.isAutomatic else { return }
+            resolveInitialPresentation(presented: true)
+        }
         .environment(\.onboardingPresentationID, contentID)
         .preferredColorScheme(preferredColorScheme)
         .storeSheet(isPresented: storeSheet)
@@ -2389,8 +2395,12 @@ public struct OnboardingSheet<CardContent: View, RequiredActionContent: View>: V
                     presentReplayIfPossible()
                 }
             }
-            .onChange(of: isActive) { _ in
-                cancelRefresh()
+            .onChange(of: isActive) { active in
+                if active {
+                    refresh()
+                } else {
+                    cancelRefresh()
+                }
             }
             .onChange(of: hasSeenOnboarding) { _ in
                 refresh()
@@ -2479,7 +2489,15 @@ public struct OnboardingSheet<CardContent: View, RequiredActionContent: View>: V
                 isFinished = false
             }
             isPresented = shouldPresent
+            if !shouldPresent { resolveInitialPresentation(presented: false) }
         }
+    }
+
+    @MainActor
+    private func resolveInitialPresentation(presented: Bool) {
+        guard isActive, !didResolveInitialPresentation else { return }
+        didResolveInitialPresentation = true
+        onInitialPresentationResolved(presented)
     }
 
     private func cancelRefresh() {
@@ -2529,6 +2547,7 @@ public extension View {
         isActive: Bool,
         isPresentingStoreSheet: Binding<Bool> = .constant(false),
         cards: [OnboardingCard],
+        onInitialPresentationResolved: @escaping @MainActor (Bool) -> Void = { _ in },
         replayRequestID: Binding<UUID?> = .constant(nil),
         onRequiredAction: @escaping (OnboardingCard, @escaping () -> Void) -> Void,
         onSkipOptionalAction: @escaping (OnboardingCard, @escaping () -> Void) -> Void = { _, complete in complete() },
@@ -2541,6 +2560,7 @@ public extension View {
                 isActive: isActive,
                 isPresentingStoreSheet: isPresentingStoreSheet,
                 cards: cards,
+                onInitialPresentationResolved: onInitialPresentationResolved,
                 replayRequestID: replayRequestID,
                 onRequiredAction: onRequiredAction,
                 onSkipOptionalAction: onSkipOptionalAction,
