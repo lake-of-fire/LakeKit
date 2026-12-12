@@ -60,6 +60,10 @@ public class StoreViewModel: NSObject, ObservableObject {
     private(set) var subscriptionRefreshTask: Task<Void, Never>?
     private var subscriptionMonitorTask: Task<Void, Never>?
     private(set) var externalSubscriptionTask: Task<Void, Never>?
+    private var externalSubscriptionTimeoutTask: Task<Void, Never>?
+    var waitForExternalSubscriptionTimeout: @MainActor () async throws -> Void = {
+        try await Task.sleep(nanoseconds: 15_000_000_000)
+    }
     private var restorePurchasesTask: Task<String?, Never>?
     private(set) var purchaseTask: Task<Void, Never>?
     private var externalAccountObservation: AnyCancellable?
@@ -203,6 +207,7 @@ public class StoreViewModel: NSObject, ObservableObject {
     deinit {
         subscriptionRefreshTask?.cancel()
         externalSubscriptionTask?.cancel()
+        externalSubscriptionTimeoutTask?.cancel()
         subscriptionMonitorTask?.cancel()
         restorePurchasesTask?.cancel()
         purchaseTask?.cancel()
@@ -251,6 +256,7 @@ public class StoreViewModel: NSObject, ObservableObject {
     public func invalidateExternalSubscription() {
         externalSubscriptionGeneration &+= 1
         externalSubscriptionTask?.cancel()
+        externalSubscriptionTimeoutTask?.cancel()
         externalRefreshPending = false
         externalSubscriptionEnabled = false
         externalEntitlementState = hasExternalSubscriptionProvider ? .checking : .inactive
@@ -285,6 +291,7 @@ public class StoreViewModel: NSObject, ObservableObject {
         let externalGeneration = externalSubscriptionGeneration
         subscriptionRefreshTask?.cancel()
         externalSubscriptionTask?.cancel()
+        externalSubscriptionTimeoutTask?.cancel()
         // Keep the last StoreKit result while revalidating. Pending work is tracked
         // separately, and the new snapshot (including empty/error) replaces it.
         let shouldCheckExternal = externalSubscriptionEnabled && hasExternalSubscriptionProvider
@@ -308,6 +315,18 @@ public class StoreViewModel: NSObject, ObservableObject {
             externalSubscriptionTask = Task { @MainActor [weak self] in
                 guard let self else { return }
                 await self.readExternalEntitlement(generation: externalGeneration)
+            }
+            // A provider can ignore cancellation. Retire its generation independently
+            // so a stalled request cannot keep Restore or the paywall busy forever.
+            externalSubscriptionTimeoutTask = Task { @MainActor [weak self, waitForExternalSubscriptionTimeout] in
+                do {
+                    try await waitForExternalSubscriptionTimeout()
+                } catch { return }
+                guard let self, !Task.isCancelled,
+                      externalGeneration == externalSubscriptionGeneration, externalRefreshPending else { return }
+                externalSubscriptionGeneration &+= 1
+                externalSubscriptionTask?.cancel()
+                completeExternalEntitlement(.unavailable)
             }
         } else {
             externalSubscriptionTask = nil
@@ -387,6 +406,11 @@ public class StoreViewModel: NSObject, ObservableObject {
             state = .unavailable
         }
         guard generation == externalSubscriptionGeneration, !Task.isCancelled else { return }
+        externalSubscriptionTimeoutTask?.cancel()
+        completeExternalEntitlement(state)
+    }
+
+    private func completeExternalEntitlement(_ state: SubscriptionEntitlementState) {
         externalEntitlementState = state
         externalRefreshPending = false
         publishCombinedEntitlementState()

@@ -329,6 +329,44 @@ final class SubscriptionEntitlementTests: XCTestCase {
     }
 
     @MainActor
+    func testRestoreTimesOutStalledExternalReadAndRejectsItsLateGrantAfterRetry() async {
+        await withModel { model in
+            let backendStarted = EntitlementTestGate<Void>()
+            let releaseBackend = EntitlementTestGate<Bool>()
+            let timeout = EntitlementTestGate<Void>()
+            let normalTimeout = model.waitForExternalSubscriptionTimeout
+            model.waitForExternalSubscriptionTimeout = { await timeout.wait() }
+            model.isSubscribedFromElsewhereCallback = { _ in
+                backendStarted.open(())
+                return await releaseBackend.wait()
+            }
+
+            let restore = Task { @MainActor in await model.restorePurchases() }
+            await backendStarted.wait()
+            let obsoleteWorker = model.externalSubscriptionTask
+            await model.subscriptionRefreshTask?.value
+            XCTAssertTrue(model.isRestoringPurchases)
+            XCTAssertEqual(model.entitlementState, .checking)
+
+            timeout.open(())
+            let error = await restore.value
+            XCTAssertNotNil(error)
+            XCTAssertEqual(model.entitlementState, .unavailable)
+            XCTAssertFalse(model.isRestoringPurchases)
+            XCTAssertEqual(obsoleteWorker?.isCancelled, true)
+
+            model.waitForExternalSubscriptionTimeout = normalTimeout
+            model.isSubscribedFromElsewhereCallback = { _ in false }
+            await model.restorePurchases()
+            XCTAssertEqual(model.entitlementState, .inactive)
+            releaseBackend.open(true)
+            await obsoleteWorker?.value
+            XCTAssertFalse(model.isSubscribedFromElsewhere)
+            XCTAssertEqual(model.entitlementState, .inactive)
+        }
+    }
+
+    @MainActor
     func testRestoreReportsInterruptedVerificationDuringAccountTransition() async {
         await withModel { model in
             let backendStarted = EntitlementTestGate<Void>()
