@@ -559,6 +559,26 @@ public struct StoreView: View {
                 )
                 .frame(maxWidth: storeOptionsMaxWidth(geometrySize: geometry.size))
                 .padding(.bottom, 10)
+
+                if storeViewModel.purchaseState == .pending, !storeViewModel.isSubscribed {
+                    VStack(spacing: 6) {
+                        if storeViewModel.entitlementState == .checking {
+                            ProgressView("Checking purchase status…")
+                        } else {
+                            if storeViewModel.entitlementState == .unavailable {
+                                Text("Your purchase could not be verified. Please try again.")
+                            } else {
+                                Text("If your request was declined or expired, check its status before trying again.")
+                            }
+                            Button("Check Purchase Status") {
+                                Task { @MainActor in await storeViewModel.checkPendingPurchase() }
+                            }
+                        }
+                    }
+                    .font(.callout)
+                    .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
+                }
                 
                 if let productGroupSubtitle = storeViewModel.productGroupSubtitle, !productGroupSubtitle.isEmpty {
                     Text(productGroupSubtitle)

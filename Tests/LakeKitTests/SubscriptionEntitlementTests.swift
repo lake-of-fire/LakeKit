@@ -89,6 +89,46 @@ final class SubscriptionEntitlementTests: XCTestCase {
     }
 
     @MainActor
+    func testPendingPurchaseCanBeRetriedAfterExplicitNegativeCheckWithoutAnApprovalEvent() async {
+        await withModel { model in
+            XCTAssertTrue(model.performPurchase { model.purchaseState = .pending })
+            await model.purchaseTask?.value
+            await model.reconcileEntitlements()
+            XCTAssertEqual(model.purchaseState, .pending, "Automatic refresh must not authorize a duplicate tap")
+
+            model.entitlementClient.current = { throw FixtureError.offline }
+            await model.checkPendingPurchase()
+            XCTAssertEqual(model.entitlementState, .unavailable)
+            XCTAssertEqual(model.purchaseState, .pending)
+            XCTAssertFalse(model.performPurchase {})
+
+            model.entitlementClient.current = { [] }
+            await model.checkPendingPurchase()
+            XCTAssertEqual(model.entitlementState, .inactive)
+            XCTAssertEqual(model.purchaseState, .notPurchased)
+            XCTAssertTrue(model.performPurchase { model.purchaseState = .cancelled })
+            await model.purchaseTask?.value
+        }
+    }
+
+    @MainActor
+    func testExternalPremiumGrantDoesNotApprovePendingApplePurchase() async {
+        await withModel { model in
+            model.purchaseState = .pending
+            model.isSubscribedFromElsewhereCallback = { _ in true }
+            await model.reconcileEntitlements()
+            await model.subscriptionRefreshTask?.value
+            XCTAssertTrue(model.isSubscribed)
+            XCTAssertEqual(model.purchaseState, .pending)
+
+            model.isSubscribedFromElsewhereCallback = { _ in false }
+            await model.reconcileEntitlements()
+            XCTAssertEqual(model.entitlementState, .inactive)
+            XCTAssertEqual(model.purchaseState, .pending)
+        }
+    }
+
+    @MainActor
     func testApprovedPendingPurchaseDoesNotBlockResubscriptionAfterExpiry() async {
         await withModel { model in
             model.purchaseState = .pending

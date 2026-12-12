@@ -203,6 +203,16 @@ public class StoreViewModel: NSObject, ObservableObject {
         }
         return true
     }
+
+    /// Declined and expired Ask to Buy requests may produce no transaction.
+    /// Reopen purchasing only on an explicit check with a fresh negative result.
+    func checkPendingPurchase() async {
+        guard purchaseTask == nil, purchaseState == .pending, !isSubscribed else { return }
+        await reconcileEntitlements()
+        guard !Task.isCancelled, purchaseTask == nil, purchaseState == .pending,
+              entitlementState == .inactive else { return }
+        purchaseState = .notPurchased
+    }
     
     deinit {
         subscriptionRefreshTask?.cancel()
@@ -382,6 +392,10 @@ public class StoreViewModel: NSObject, ObservableObject {
         guard generation == subscriptionRefreshGeneration, !Task.isCancelled else { return }
         appleEntitlementState = state
         appleRefreshPending = false
+        // Manabi access unlocks Premium independently of Ask to Buy approval.
+        if state == .active, purchaseState == .pending {
+            purchaseState = .purchased
+        }
         publishCombinedEntitlementState()
         notifyReconciliationWaiters()
     }
@@ -432,12 +446,6 @@ public class StoreViewModel: NSObject, ObservableObject {
     }
 
     private func publishEntitlementState(_ state: SubscriptionEntitlementState) {
-        // Approval arrives through the entitlement listener rather than the
-        // original purchase result. Retire pending so a later expiry can offer
-        // resubscription instead of retaining a completed approval indefinitely.
-        if state == .active, purchaseState == .pending {
-            purchaseState = .purchased
-        }
 #if DEBUG
         SubscriptionEntitlementDiagnostics.record("publish generation=\(subscriptionRefreshGeneration) state=\(state)")
 #endif
