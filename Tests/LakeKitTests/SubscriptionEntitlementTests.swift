@@ -16,7 +16,7 @@ final class SubscriptionEntitlementTests: XCTestCase {
                 operations += 1
                 firstStarted.open(())
                 await releaseFirst.wait()
-                model.purchaseState = .cancelled
+                return .result(.cancelled)
             }
             let firstTask = model.purchaseTask
             guard firstAccepted else {
@@ -24,7 +24,10 @@ final class SubscriptionEntitlementTests: XCTestCase {
             }
             await firstStarted.wait()
 
-            let secondAccepted = model.performPurchase { operations += 1 }
+            let secondAccepted = model.performPurchase {
+                operations += 1
+                return .result(.cancelled)
+            }
             let stateWhileFirstIsPending = model.purchaseState
             releaseFirst.open(())
             await firstTask?.value
@@ -39,8 +42,8 @@ final class SubscriptionEntitlementTests: XCTestCase {
             let retryStarted = EntitlementTestGate<Void>()
             let retryAccepted = model.performPurchase {
                 operations += 1
-                model.purchaseState = .notPurchased
                 retryStarted.open(())
+                return .result(.notPurchased)
             }
             let retryTask = model.purchaseTask
             guard retryAccepted else {
@@ -57,10 +60,64 @@ final class SubscriptionEntitlementTests: XCTestCase {
     }
 
     @MainActor
+    func testDirectPurchaseFinishesOnlyAfterFreshAppleGrantDespiteExternalAccess() async {
+        await withModel { model in
+            let appleStarted = EntitlementTestGate<Void>()
+            let releaseApple = EntitlementTestGate<[SubscriptionEntitlement]>()
+            model.entitlementClient.current = {
+                appleStarted.open(())
+                return await releaseApple.wait()
+            }
+            model.isSubscribedFromElsewhereCallback = { _ in true }
+            var finishes = 0
+            let admitted = model.performPurchase {
+                .verifiedSubscription {
+                    XCTAssertTrue(model.isSubscribed)
+                    XCTAssertEqual(model.purchaseState, .purchased)
+                    finishes += 1
+                }
+            }
+            guard admitted else { return XCTFail("The first purchase should be admitted") }
+            await appleStarted.wait()
+            await model.externalSubscriptionTask?.value
+            XCTAssertTrue(model.isSubscribedFromElsewhere)
+            XCTAssertEqual(finishes, 0)
+            XCTAssertEqual(model.purchaseState, .inProgress)
+            XCTAssertFalse(model.performPurchase { .result(.cancelled) })
+
+            releaseApple.open([.verified(productID: Self.monthly)])
+            await model.purchaseTask?.value
+            XCTAssertEqual(finishes, 1)
+            XCTAssertNil(model.purchaseTask)
+        }
+    }
+
+    @MainActor
+    func testDirectPurchaseRemainsUnfinishedIfAppleCannotVerifyDelivery() async {
+        await withModel { model in
+            model.entitlementClient.current = { throw FixtureError.offline }
+            XCTAssertTrue(model.performPurchase {
+                .verifiedSubscription { XCTFail("An unavailable snapshot cannot confirm delivery") }
+            })
+            await model.purchaseTask?.value
+            XCTAssertEqual(model.entitlementState, .unavailable)
+            XCTAssertEqual(model.purchaseState, .failedVerification)
+            XCTAssertNil(model.purchaseTask)
+
+            model.entitlementClient.current = { [] }
+            XCTAssertTrue(model.performPurchase { throw FixtureError.offline })
+            await model.purchaseTask?.value
+            XCTAssertEqual(model.purchaseState, .failed)
+            XCTAssertEqual(model.entitlementState, .inactive)
+            XCTAssertNil(model.purchaseTask)
+        }
+    }
+
+    @MainActor
     func testPendingPurchaseBlocksRetryAfterItsTaskCompletes() async {
         await withModel { model in
             let accepted = model.performPurchase {
-                model.purchaseState = .pending
+                .result(.pending)
             }
             let task = model.purchaseTask
             await task?.value
@@ -68,7 +125,7 @@ final class SubscriptionEntitlementTests: XCTestCase {
             XCTAssertTrue(accepted)
             XCTAssertNil(model.purchaseTask)
             XCTAssertEqual(model.purchaseState, .pending)
-            XCTAssertFalse(model.performPurchase {})
+            XCTAssertFalse(model.performPurchase { .result(.cancelled) })
             XCTAssertEqual(model.purchaseState, .pending)
         }
     }
@@ -91,7 +148,7 @@ final class SubscriptionEntitlementTests: XCTestCase {
     @MainActor
     func testPendingPurchaseCanBeRetriedAfterExplicitNegativeCheckWithoutAnApprovalEvent() async {
         await withModel { model in
-            XCTAssertTrue(model.performPurchase { model.purchaseState = .pending })
+            XCTAssertTrue(model.performPurchase { .result(.pending) })
             await model.purchaseTask?.value
             await model.reconcileEntitlements()
             XCTAssertEqual(model.purchaseState, .pending, "Automatic refresh must not authorize a duplicate tap")
@@ -100,13 +157,13 @@ final class SubscriptionEntitlementTests: XCTestCase {
             await model.checkPendingPurchase()
             XCTAssertEqual(model.entitlementState, .unavailable)
             XCTAssertEqual(model.purchaseState, .pending)
-            XCTAssertFalse(model.performPurchase {})
+            XCTAssertFalse(model.performPurchase { .result(.cancelled) })
 
             model.entitlementClient.current = { [] }
             await model.checkPendingPurchase()
             XCTAssertEqual(model.entitlementState, .inactive)
             XCTAssertEqual(model.purchaseState, .notPurchased)
-            XCTAssertTrue(model.performPurchase { model.purchaseState = .cancelled })
+            XCTAssertTrue(model.performPurchase { .result(.cancelled) })
             await model.purchaseTask?.value
         }
     }

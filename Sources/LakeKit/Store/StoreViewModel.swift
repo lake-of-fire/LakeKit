@@ -175,20 +175,50 @@ public class StoreViewModel: NSObject, ObservableObject {
     
     @MainActor
     public func purchase(storeProduct: StoreProduct, storeKitProduct: Product, priceViewModel: PriceViewModel) {
-        guard storeProduct.filterPurchase(storeProduct) else { return }
-        performPurchase {
-            let appAccountToken = Self.getOrCreateAppAccountToken()
-            await priceViewModel.purchase(product: storeKitProduct, options: [
-                .appAccountToken(appAccountToken),
-            ])
+        let isSubscription = storeKitProduct.type == .autoRenewable
+        if isSubscription {
+            guard entitlementState == .inactive, subscriptionProductIDs.contains(storeKitProduct.id) else { return }
         }
+        guard storeProduct.id == storeKitProduct.id, storeProduct.filterPurchase(storeProduct) else { return }
+        performPurchase {
+            let options: Set<Product.PurchaseOption> = [.appAccountToken(Self.getOrCreateAppAccountToken())]
+            guard isSubscription else {
+                // StoreHelper still handles consumable delivery and its Keychain inventory.
+                await priceViewModel.purchase(product: storeKitProduct, options: options)
+                return .result(priceViewModel.purchaseState)
+            }
+            guard AppStore.canMakePayments else { return .result(.userCannotMakePayments) }
+#if os(visionOS)
+            guard let scene = UIApplication.shared.connectedScenes.first else { return .result(.failed) }
+            let result = try await storeKitProduct.purchase(confirmIn: scene, options: options)
+#else
+            let result = try await storeKitProduct.purchase(options: options)
+#endif
+            switch result {
+            case .success(.verified(let transaction)):
+                return .verifiedSubscription { await transaction.finish() }
+            case .success(.unverified):
+                return .result(.failedVerification)
+            case .pending:
+                return .result(.pending)
+            case .userCancelled:
+                return .result(.cancelled)
+            @unknown default:
+                return .result(.unknown)
+            }
+        }
+    }
+
+    enum PurchaseOutcome {
+        case verifiedSubscription(finish: @MainActor () async -> Void)
+        case result(PurchaseState)
     }
 
     /// Admit one purchase operation at a time, including taps whose async
     /// prerequisite checks complete while an earlier purchase is still active.
     @discardableResult
     @MainActor
-    func performPurchase(_ operation: @escaping @MainActor () async -> Void) -> Bool {
+    func performPurchase(_ operation: @escaping @MainActor () async throws -> PurchaseOutcome) -> Bool {
         guard purchaseTask == nil,
               purchaseState != .inProgress,
               purchaseState != .pending else {
@@ -196,10 +226,29 @@ public class StoreViewModel: NSObject, ObservableObject {
         }
         purchaseState = .inProgress
         purchaseTask = Task { @MainActor [weak self] in
-            await operation()
             guard let self else { return }
-            await reconcileEntitlements()
-            purchaseTask = nil
+            defer { purchaseTask = nil }
+            let outcome: PurchaseOutcome
+            do {
+                outcome = try await operation()
+            } catch {
+                outcome = .result(.failed)
+            }
+            switch outcome {
+            case .verifiedSubscription(let finish):
+                // A Manabi grant can unblock the UI, but only Apple's fresh
+                // snapshot can confirm delivery of this App Store purchase.
+                await reconcileEntitlements(waitForExternal: false)
+                guard !Task.isCancelled, appleEntitlementState == .active else {
+                    purchaseState = .failedVerification
+                    return
+                }
+                purchaseState = .purchased
+                await finish()
+            case .result(let state):
+                purchaseState = state
+                await reconcileEntitlements()
+            }
         }
         return true
     }

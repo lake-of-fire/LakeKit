@@ -47,8 +47,8 @@ public struct PurchaseOptionView: View {
     }
 }
 
-/// Ownership comes from the app's reconciled entitlement, while purchase activity
-/// continues to come from StoreHelper's purchase result.
+/// Ownership comes from reconciled entitlements. A StoreKit purchase result
+/// describes purchase activity and cannot independently authorize access.
 enum SubscriptionPurchasePolicy {
     static func presentationState(
         entitlementState: SubscriptionEntitlementState,
