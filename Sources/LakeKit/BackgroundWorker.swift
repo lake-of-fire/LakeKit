@@ -51,7 +51,7 @@ open class BackgroundWorker: NSObject {
                 thread?.cancel()
                 if let runLoop {
                     // Cover cancellation between the loop condition and run().
-                    CFRunLoopPerformBlock(runLoop, kCFRunLoopDefaultMode) {
+                    CFRunLoopPerformBlock(runLoop, RunLoop.Mode.default.rawValue as CFString) {
                         CFRunLoopStop(CFRunLoopGetCurrent())
                     }
                     CFRunLoopWakeUp(runLoop)
