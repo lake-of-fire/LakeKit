@@ -1758,10 +1758,9 @@ struct OnboardingView<CardContent: View, RequiredActionContent: View>: View {
         guard isPresentingSheet, hasPresentedStoreSheet, isShowingLastCard else { return }
 
         Task { @MainActor in
-            storeViewModel.refreshIsSubscribed(storeHelper: storeHelper)
-            try? await Task.sleep(nanoseconds: 500_000_000)
-            guard isPresentingSheet, hasPresentedStoreSheet, isShowingLastCard else { return }
-            guard storeViewModel.isSubscribed || storeViewModel.isSubscribedFromElsewhere || !AdsViewModel.shared.showAds else { return }
+            await storeViewModel.reconcileEntitlements()
+            guard !Task.isCancelled, isPresentingSheet, hasPresentedStoreSheet,
+                  isShowingLastCard, !isPresentingStoreSheet, storeViewModel.isSubscribed else { return }
 
             hasSeenOnboarding = true
             hasRespondedToOnboarding = true
