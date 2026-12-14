@@ -241,10 +241,13 @@ public class StoreViewModel: NSObject, ObservableObject {
                 self.purchaseTask = nil
             }
             await operation()
+            if self.purchaseState == .inProgress {
+                self.purchaseState = .unknown
+            }
             if self.purchaseState == .pending {
                 self.pendingPurchaseProductID = productID
             }
-            await self.reconcileEntitlements()
+            await self.reconcileEntitlements(waitForExternal: false)
         }
         return true
     }
@@ -255,11 +258,6 @@ public class StoreViewModel: NSObject, ObservableObject {
         subscriptionMonitorTask?.cancel()
         restorePurchasesTask?.cancel()
         purchaseTask?.cancel()
-        let pendingWaiters = reconciliationWaiters.values
-        reconciliationWaiters.removeAll()
-        for waiter in pendingWaiters {
-            waiter.resume()
-        }
     }
 
     /// App-owned listeners remain live after unverified, expired, upgraded or revoked events.

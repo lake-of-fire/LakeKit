@@ -978,6 +978,51 @@ final class SubscriptionEntitlementTests: XCTestCase {
     }
 
     @MainActor
+    func testPerformPurchaseCompletesWhileExternalEntitlementCheckHangs() async {
+        await withModel { model in
+            let externalStarted = EntitlementTestGate<Void>()
+            let externalStartedFlag = TestFlag()
+            let releaseExternal = EntitlementTestGate<Bool>()
+            model.isSubscribedFromElsewhereCallback = { _ in
+                if !externalStartedFlag.value {
+                    externalStartedFlag.set()
+                    externalStarted.open(())
+                }
+                return await releaseExternal.wait()
+            }
+
+            let firstAccepted = model.performPurchase(productID: Self.monthly) {
+                // Leave purchaseState as .inProgress to confirm immediate reset before reconciliation.
+            }
+            let firstTask = model.purchaseTask
+            await externalStarted.wait()
+            await firstTask?.value
+
+            XCTAssertTrue(firstAccepted)
+            XCTAssertNil(model.purchaseTask)
+            XCTAssertEqual(model.purchaseState, .unknown)
+            XCTAssertTrue(model.externalRefreshPending)
+
+            let obsoleteExternalTask = model.externalSubscriptionTask
+            var switched = false
+            let switchAccepted = model.performPurchase(productID: Self.annual) {
+                switched = true
+                model.purchaseState = .cancelled
+            }
+            await model.purchaseTask?.value
+
+            XCTAssertTrue(switchAccepted)
+            XCTAssertTrue(switched)
+            XCTAssertNil(model.purchaseTask)
+            XCTAssertEqual(model.purchaseState, .cancelled)
+
+            releaseExternal.open(false)
+            await obsoleteExternalTask?.value
+            await model.externalSubscriptionTask?.value
+        }
+    }
+
+    @MainActor
     func testPendingPurchaseIsScopedPerProductAndClearedOnResetOrRestore() async {
         await withModel { model in
             let monthlyAccepted = model.performPurchase(productID: Self.monthly) {

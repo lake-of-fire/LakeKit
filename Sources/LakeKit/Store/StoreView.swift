@@ -547,10 +547,15 @@ public struct StoreView: View {
             || storeViewModel.externalEntitlementState == .unavailable
             || storeViewModel.entitlementState == .unavailable {
             let message: String = {
+                if storeViewModel.appleEntitlementState == .unavailable,
+                   storeViewModel.externalEntitlementState == .unavailable {
+                    return "Unable to verify your App Store and Manabi account subscriptions right now. Please check your connection and retry."
+                }
                 if storeViewModel.appleEntitlementState == .unavailable {
                     return "Unable to verify your App Store subscription right now. Please check your connection and retry."
                 }
-                if storeViewModel.externalEntitlementState == .unavailable {
+                if storeViewModel.externalEntitlementState == .unavailable,
+                   storeViewModel.effectiveAppleEntitlementState == .inactive {
                     return "Unable to verify your Manabi account subscription right now. You can still subscribe with Apple below, or retry verification."
                 }
                 return "Unable to verify your subscription status right now. Please retry."
