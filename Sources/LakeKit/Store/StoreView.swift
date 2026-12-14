@@ -541,6 +541,49 @@ public struct StoreView: View {
         .padding(.horizontal)
     }
     
+    @ViewBuilder private var entitlementUnavailableBanner: some View {
+        if storeViewModel.entitlementState != .active,
+           storeViewModel.appleEntitlementState == .unavailable
+            || storeViewModel.externalEntitlementState == .unavailable
+            || storeViewModel.entitlementState == .unavailable {
+            let message: String = {
+                if storeViewModel.appleEntitlementState == .unavailable {
+                    return "Unable to verify your App Store subscription right now. Please check your connection and retry."
+                }
+                if storeViewModel.externalEntitlementState == .unavailable {
+                    return "Unable to verify your Manabi account subscription right now. You can still subscribe with Apple below, or retry verification."
+                }
+                return "Unable to verify your subscription status right now. Please retry."
+            }()
+            HStack(alignment: .center, spacing: 10) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .foregroundColor(.orange)
+                    .accessibilityHidden(true)
+                Text(message)
+                    .font(.footnote)
+                    .foregroundColor(.primary)
+                    .multilineTextAlignment(.leading)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 4)
+                Button("Retry") {
+                    Task { @MainActor in
+                        await storeViewModel.reconcileEntitlements()
+                    }
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(storeViewModel.entitlementState == .checking)
+            }
+            .padding(10)
+            .background(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(Color.orange.opacity(0.12))
+            )
+            .padding(.horizontal, 4)
+            .padding(.bottom, 6)
+        }
+    }
+
     @ViewBuilder private func primaryPurchasingView(geometry: GeometryProxy, scrollValue: ScrollViewProxy) -> some View {
         VStack {
             VStack {
@@ -551,6 +594,8 @@ public struct StoreView: View {
                     .lineSpacing(3)
                     .fixedSize(horizontal: false, vertical: true)
                     .padding(.bottom, 4)
+
+                entitlementUnavailableBanner
                 
                 purchaseOptionsGrid(
                     storeProductVersions: storeViewModel.products,
@@ -778,6 +823,9 @@ public struct StoreView: View {
                     .padding(.bottom)
                 }
             }
+        }
+        .onAppear {
+            storeViewModel.clearPendingPurchaseState()
         }
         .task(id: storeViewModel.isSubscribed) { @MainActor in
             if storeViewModel.isSubscribed {

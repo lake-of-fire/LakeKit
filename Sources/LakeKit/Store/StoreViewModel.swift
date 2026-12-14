@@ -50,6 +50,7 @@ public class StoreViewModel: NSObject, ObservableObject {
     @Published public var faq = OrderedDictionary<String, String>()
     
     @Published public var purchaseState: PurchaseState = .unknown
+    @Published public private(set) var pendingPurchaseProductID: String?
     
     @AppStorage("pendingReferralCode") private var pendingReferralCode: String?
     public var isSubscribed: Bool { entitlementState == .active }
@@ -63,14 +64,26 @@ public class StoreViewModel: NSObject, ObservableObject {
     private var restorePurchasesTask: Task<String?, Never>?
     private(set) var purchaseTask: Task<Void, Never>?
     private var externalAccountObservation: AnyCancellable?
-    private var externalEntitlementState: SubscriptionEntitlementState = .inactive
+    @Published public private(set) var externalEntitlementState: SubscriptionEntitlementState = .inactive
     private var subscriptionRefreshGeneration: UInt64 = 0
     private var externalSubscriptionGeneration: UInt64 = 0
-    private var appleRefreshPending = false
-    private var externalRefreshPending = false
+    @Published private(set) var appleRefreshPending = false
+    @Published private(set) var externalRefreshPending = false
     private var reconciliationWaiters: [UUID: CheckedContinuation<Void, Never>] = [:]
-    private var appleEntitlementState: SubscriptionEntitlementState = .checking
+    @Published public private(set) var appleEntitlementState: SubscriptionEntitlementState = .checking
     private var externalSubscriptionEnabled = true
+
+    public var effectiveAppleEntitlementState: SubscriptionEntitlementState {
+        if appleEntitlementState == .active { return .active }
+        if appleRefreshPending { return .checking }
+        return appleEntitlementState
+    }
+
+    public var effectiveExternalEntitlementState: SubscriptionEntitlementState {
+        if externalEntitlementState == .active { return .active }
+        if externalRefreshPending { return .checking }
+        return externalEntitlementState
+    }
     private let additionalSubscriptionProductIDs: Set<String>
     // Compatibility snapshots are outputs of fenced reconciliation, never authority
     // for a fresh model or a replacement account.
@@ -163,16 +176,14 @@ public class StoreViewModel: NSObject, ObservableObject {
     
     @MainActor
     public func productSubscriptionInfo(productID: String, storeHelper: StoreHelper) async -> PrePurchaseSubscriptionInfo? {
-        let productIDs = (products + studentProducts).map { $0.id }
         let priceViewModel = PriceViewModel(storeHelper: storeHelper, purchaseState: .constant(.notStarted))
-        let prePurchaseSubInfo = await priceViewModel.getPrePurchaseSubscriptionInfo(productId: highlightedProductID)
-        return prePurchaseSubInfo
+        return await priceViewModel.getPrePurchaseSubscriptionInfo(productId: productID)
     }
     
     @MainActor
     public func purchase(storeProduct: StoreProduct, storeKitProduct: Product, priceViewModel: PriceViewModel) {
         guard storeProduct.filterPurchase(storeProduct) else { return }
-        performPurchase {
+        performPurchase(productID: storeKitProduct.id) {
             let appAccountToken = Self.getOrCreateAppAccountToken()
             await priceViewModel.purchase(product: storeKitProduct, options: [
                 .appAccountToken(appAccountToken),
@@ -180,22 +191,60 @@ public class StoreViewModel: NSObject, ObservableObject {
         }
     }
 
+    func isPurchasePending(for productID: String) -> Bool {
+        guard purchaseState == .pending else { return false }
+        guard let pendingPurchaseProductID else { return true }
+        return pendingPurchaseProductID == productID
+    }
+
+    /// Clear a stale Ask-to-Buy `.pending` state when the user reopens the store
+    /// or restores purchases without finding an active subscription.
+    public func clearPendingPurchaseState() {
+        guard purchaseTask == nil, purchaseState == .pending else { return }
+        purchaseState = .unknown
+        pendingPurchaseProductID = nil
+    }
+
     /// Admit one purchase operation at a time, including taps whose async
     /// prerequisite checks complete while an earlier purchase is still active.
     @discardableResult
     @MainActor
-    func performPurchase(_ operation: @escaping @MainActor () async -> Void) -> Bool {
-        guard purchaseTask == nil,
-              purchaseState != .inProgress,
-              purchaseState != .pending else {
+    func performPurchase(
+        productID: String? = nil,
+        _ operation: @escaping @MainActor () async -> Void
+    ) -> Bool {
+        guard purchaseTask == nil, purchaseState != .inProgress else {
             return false
         }
+        if purchaseState == .pending {
+            // Keep blocking duplicate taps for the same pending product (or
+            // unscoped legacy pending state), but allow switching to another product.
+            guard let productID,
+                  let pendingPurchaseProductID,
+                  pendingPurchaseProductID != productID else {
+                return false
+            }
+        }
+        pendingPurchaseProductID = nil
         purchaseState = .inProgress
         purchaseTask = Task { @MainActor [weak self] in
-            await operation()
             guard let self else { return }
-            await reconcileEntitlements()
-            purchaseTask = nil
+            defer {
+                if self.purchaseState == .inProgress {
+                    self.purchaseState = .unknown
+                }
+                if self.purchaseState == .pending {
+                    self.pendingPurchaseProductID = productID
+                } else {
+                    self.pendingPurchaseProductID = nil
+                }
+                self.purchaseTask = nil
+            }
+            await operation()
+            if self.purchaseState == .pending {
+                self.pendingPurchaseProductID = productID
+            }
+            await self.reconcileEntitlements()
         }
         return true
     }
@@ -206,6 +255,11 @@ public class StoreViewModel: NSObject, ObservableObject {
         subscriptionMonitorTask?.cancel()
         restorePurchasesTask?.cancel()
         purchaseTask?.cancel()
+        let pendingWaiters = reconciliationWaiters.values
+        reconciliationWaiters.removeAll()
+        for waiter in pendingWaiters {
+            waiter.resume()
+        }
     }
 
     /// App-owned listeners remain live after unverified, expired, upgraded or revoked events.
@@ -214,12 +268,13 @@ public class StoreViewModel: NSObject, ObservableObject {
         let updates = entitlementClient.updates(subscriptionProductIDs)
         subscriptionMonitorTask = Task { @MainActor [weak self] in
             for await update in updates {
-                guard !Task.isCancelled else { break }
+                guard !Task.isCancelled, self != nil else { break }
 #if DEBUG
                 SubscriptionEntitlementDiagnostics.record("monitor dequeue")
 #endif
                 await self?.reconcileEntitlements(waitForExternal: false)
-                guard !Task.isCancelled else { break }
+                guard let self, !Task.isCancelled else { break }
+                guard self.appleEntitlementState != .unavailable else { continue }
                 await update.finish?()
             }
             self?.subscriptionMonitorTask = nil
@@ -413,6 +468,7 @@ public class StoreViewModel: NSObject, ObservableObject {
         // resubscription instead of retaining a completed approval indefinitely.
         if state == .active, purchaseState == .pending {
             purchaseState = .purchased
+            pendingPurchaseProductID = nil
         }
 #if DEBUG
         SubscriptionEntitlementDiagnostics.record("publish generation=\(subscriptionRefreshGeneration) state=\(state)")
@@ -447,6 +503,9 @@ public class StoreViewModel: NSObject, ObservableObject {
         do {
             try await entitlementClient.sync()
             await reconcileEntitlements()
+            if entitlementState != .active {
+                clearPendingPurchaseState()
+            }
             switch entitlementState {
             case .active:
                 return nil

@@ -472,7 +472,16 @@ final class SubscriptionEntitlementTests: XCTestCase {
             var snapshot: [SubscriptionEntitlement] = []
             var observedProductIDs: Set<String> = []
             var observers = 0
-            model.entitlementClient.current = { snapshot }
+            let unverifiedRead = EntitlementTestGate<Void>()
+            let unverifiedFinished = TestFlag()
+            var reads = 0
+            model.entitlementClient.current = {
+                reads += 1
+                if reads == 1 {
+                    unverifiedRead.open(())
+                }
+                return snapshot
+            }
             model.invalidateExternalSubscription()
             model.entitlementClient.updates = { productIDs in
                 observedProductIDs = productIDs
@@ -484,8 +493,13 @@ final class SubscriptionEntitlementTests: XCTestCase {
             XCTAssertEqual(observers, 1)
             XCTAssertEqual(observedProductIDs, [Self.monthly, Self.annual])
 
+            snapshot = [.unverified(productID: Self.monthly)]
+            continuation.yield(.init(finish: {
+                await unverifiedFinished.set()
+            }))
+            await unverifiedRead.wait()
+
             let events: [([SubscriptionEntitlement], SubscriptionEntitlementState)] = [
-                ([.unverified(productID: Self.monthly)], .unavailable),
                 ([.verified(productID: Self.monthly, revoked: true)], .inactive),
                 ([.verified(productID: Self.monthly, upgraded: true)], .inactive),
                 ([.verified(productID: Self.annual)], .active),
@@ -500,6 +514,7 @@ final class SubscriptionEntitlementTests: XCTestCase {
                 XCTAssertEqual(stateWhenFinished, expectedState)
                 XCTAssertEqual(model.entitlementState, expectedState)
             }
+            XCTAssertFalse(unverifiedFinished.value, "Monitor must not finish a transaction while Apple entitlement state is unavailable")
             XCTAssertTrue(model.isSubscribed)
         }
     }
@@ -881,6 +896,215 @@ final class SubscriptionEntitlementTests: XCTestCase {
     }
 
     @MainActor
+    func testExternalOutageKeepsApplePurchaseEnabledWhilePreventingDoublePurchase() async {
+        await withModel { model in
+            model.entitlementClient.current = { [] }
+            model.isSubscribedFromElsewhereCallback = { _ in throw FixtureError.offline }
+
+            await model.reconcileEntitlements()
+
+            XCTAssertEqual(model.entitlementState, .unavailable)
+            XCTAssertEqual(model.effectiveAppleEntitlementState, .inactive)
+            XCTAssertEqual(model.effectiveExternalEntitlementState, .unavailable)
+            XCTAssertEqual(
+                SubscriptionPurchasePolicy.presentationState(
+                    entitlementState: model.entitlementState,
+                    appleEntitlementState: model.effectiveAppleEntitlementState,
+                    externalEntitlementState: model.effectiveExternalEntitlementState,
+                    purchaseState: model.purchaseState,
+                    isPendingForProduct: model.isPurchasePending(for: Self.monthly)
+                ),
+                .notPurchased,
+                "External backend outages must not disable Apple IAP purchases when Apple confirms no active subscription"
+            )
+
+            // Active on either source must still prevent double purchase.
+            XCTAssertEqual(
+                SubscriptionPurchasePolicy.presentationState(
+                    entitlementState: .active,
+                    appleEntitlementState: .active,
+                    externalEntitlementState: .unavailable,
+                    purchaseState: .notPurchased
+                ),
+                .purchased
+            )
+            XCTAssertEqual(
+                SubscriptionPurchasePolicy.presentationState(
+                    entitlementState: .active,
+                    appleEntitlementState: .inactive,
+                    externalEntitlementState: .active,
+                    purchaseState: .notPurchased
+                ),
+                .purchased
+            )
+            // Apple StoreKit unavailability itself must still disable purchase buttons.
+            XCTAssertEqual(
+                SubscriptionPurchasePolicy.presentationState(
+                    entitlementState: .unavailable,
+                    appleEntitlementState: .unavailable,
+                    externalEntitlementState: .inactive,
+                    purchaseState: .notPurchased
+                ),
+                .unknown
+            )
+        }
+    }
+
+    @MainActor
+    func testPerformPurchaseClearsStuckInProgressStateOnEarlyReturn() async {
+        await withModel { model in
+            let firstAccepted = model.performPurchase(productID: Self.monthly) {
+                // Simulate early return without updating purchaseState out of .inProgress.
+            }
+            let firstTask = model.purchaseTask
+            await firstTask?.value
+
+            XCTAssertTrue(firstAccepted)
+            XCTAssertNil(model.purchaseTask)
+            XCTAssertEqual(model.purchaseState, .unknown)
+            XCTAssertNil(model.pendingPurchaseProductID)
+
+            var retried = false
+            let retryAccepted = model.performPurchase(productID: Self.monthly) {
+                retried = true
+                model.purchaseState = .cancelled
+            }
+            await model.purchaseTask?.value
+
+            XCTAssertTrue(retryAccepted)
+            XCTAssertTrue(retried)
+            XCTAssertEqual(model.purchaseState, .cancelled)
+        }
+    }
+
+    @MainActor
+    func testPendingPurchaseIsScopedPerProductAndClearedOnResetOrRestore() async {
+        await withModel { model in
+            let monthlyAccepted = model.performPurchase(productID: Self.monthly) {
+                model.purchaseState = .pending
+            }
+            await model.purchaseTask?.value
+
+            XCTAssertTrue(monthlyAccepted)
+            XCTAssertEqual(model.purchaseState, .pending)
+            XCTAssertEqual(model.pendingPurchaseProductID, Self.monthly)
+            XCTAssertTrue(model.isPurchasePending(for: Self.monthly))
+            XCTAssertFalse(model.isPurchasePending(for: Self.annual))
+
+            // Same product stays blocked as pending; other product remains enabled.
+            XCTAssertEqual(
+                SubscriptionPurchasePolicy.presentationState(
+                    entitlementState: model.entitlementState,
+                    appleEntitlementState: model.effectiveAppleEntitlementState,
+                    externalEntitlementState: model.effectiveExternalEntitlementState,
+                    purchaseState: model.purchaseState,
+                    isPendingForProduct: model.isPurchasePending(for: Self.monthly)
+                ),
+                .pending
+            )
+            XCTAssertEqual(
+                SubscriptionPurchasePolicy.presentationState(
+                    entitlementState: model.entitlementState,
+                    appleEntitlementState: model.effectiveAppleEntitlementState,
+                    externalEntitlementState: model.effectiveExternalEntitlementState,
+                    purchaseState: model.purchaseState,
+                    isPendingForProduct: model.isPurchasePending(for: Self.annual)
+                ),
+                .notPurchased
+            )
+            XCTAssertFalse(model.performPurchase(productID: Self.monthly) {})
+
+            // Switching to a different product is allowed and clears the old pending product.
+            let annualAccepted = model.performPurchase(productID: Self.annual) {
+                model.purchaseState = .pending
+            }
+            await model.purchaseTask?.value
+            XCTAssertTrue(annualAccepted)
+            XCTAssertEqual(model.pendingPurchaseProductID, Self.annual)
+            XCTAssertFalse(model.isPurchasePending(for: Self.monthly))
+            XCTAssertTrue(model.isPurchasePending(for: Self.annual))
+
+            // Reopening StoreView clears stale pending state.
+            model.clearPendingPurchaseState()
+            XCTAssertEqual(model.purchaseState, .unknown)
+            XCTAssertNil(model.pendingPurchaseProductID)
+
+            // Restore Purchases with no active subscription also clears stale pending state.
+            XCTAssertTrue(model.performPurchase(productID: Self.monthly) {
+                model.purchaseState = .pending
+            })
+            await model.purchaseTask?.value
+            XCTAssertEqual(model.purchaseState, .pending)
+
+            _ = await model.restorePurchases()
+            XCTAssertEqual(model.purchaseState, .unknown)
+            XCTAssertNil(model.pendingPurchaseProductID)
+        }
+    }
+
+    @MainActor
+    func testMonitorDoesNotFinishTransactionWhenAppleUnavailableOrModelDeallocated() async {
+        await withModel { model in
+            var continuation: AsyncStream<SubscriptionEntitlementUpdate>.Continuation!
+            let stream = AsyncStream<SubscriptionEntitlementUpdate> { continuation = $0 }
+            defer { continuation.finish() }
+
+            var shouldFail = true
+            let failedRead = EntitlementTestGate<Void>()
+            model.entitlementClient.current = {
+                if shouldFail {
+                    failedRead.open(())
+                    throw FixtureError.offline
+                }
+                return [.verified(productID: Self.monthly)]
+            }
+            model.entitlementClient.updates = { _ in stream }
+            model.startMonitoringEntitlements()
+
+            let failedUpdateFinished = TestFlag()
+            continuation.yield(.init(finish: { await failedUpdateFinished.set() }))
+            await failedRead.wait()
+
+            shouldFail = false
+            let recoveredFinished = EntitlementTestGate<SubscriptionEntitlementState>()
+            continuation.yield(.init(finish: {
+                await recoveredFinished.open(model.entitlementState)
+            }))
+            let stateAfterRecovery = await recoveredFinished.wait()
+
+            XCTAssertFalse(failedUpdateFinished.value)
+            XCTAssertEqual(stateAfterRecovery, .active)
+        }
+
+        // Verify deallocated model never calls update.finish on subsequent updates.
+        var continuation: AsyncStream<SubscriptionEntitlementUpdate>.Continuation!
+        let stream = AsyncStream<SubscriptionEntitlementUpdate> { continuation = $0 }
+        let suite = "LakeKit.MonitorDeallocTests." + UUID().uuidString
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        do {
+            let ephemeral = StoreViewModel(
+                products: [], studentProducts: [], highlightedProductID: Self.monthly,
+                headline: "Premium", subheadline: "", productGroupHeading: "", productGroupSubtitle: nil,
+                awardTitle: nil, awardImage: nil, awardTestimonial: "", awardLink: nil, benefits: [],
+                termsOfService: URL(string: "https://example.com/terms")!,
+                privacyPolicy: URL(string: "https://example.com/privacy")!, faq: [:],
+                additionalSubscriptionProductIDs: [Self.monthly],
+                subscriptionDefaults: defaults
+            )
+            ephemeral.entitlementClient = .init(current: { [] }, sync: {}, updates: { _ in stream })
+            ephemeral.startMonitoringEntitlements()
+        }
+
+        let finishedAfterDealloc = TestFlag()
+        continuation.yield(.init(finish: { await finishedAfterDealloc.set() }))
+        continuation.finish()
+        await Task.yield()
+        XCTAssertFalse(finishedAfterDealloc.value)
+    }
+
+    @MainActor
     private func withModel(defaults: UserDefaults? = nil, _ body: @MainActor (StoreViewModel) async -> Void) async {
         let suiteName = "LakeKit.SubscriptionEntitlementTests." + UUID().uuidString
         let isolatedDefaults = defaults ?? UserDefaults(suiteName: suiteName)!
@@ -915,6 +1139,15 @@ final class SubscriptionEntitlementTests: XCTestCase {
 private enum FixtureError: LocalizedError {
     case offline
     var errorDescription: String? { "Fixture StoreKit connection failed." }
+}
+
+@MainActor
+private final class TestFlag {
+    var value = false
+
+    func set() {
+        value = true
+    }
 }
 
 /// One-shot rendezvous: event order is controlled by continuations, never scheduler delays.

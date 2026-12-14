@@ -58,13 +58,43 @@ enum SubscriptionPurchasePolicy {
         entitlementState: SubscriptionEntitlementState,
         purchaseState: PurchaseState
     ) -> PurchaseState {
+        presentationState(
+            entitlementState: entitlementState,
+            appleEntitlementState: entitlementState,
+            externalEntitlementState: .inactive,
+            purchaseState: purchaseState,
+            isPendingForProduct: true
+        )
+    }
+
+    static func presentationState(
+        entitlementState: SubscriptionEntitlementState,
+        appleEntitlementState: SubscriptionEntitlementState,
+        externalEntitlementState: SubscriptionEntitlementState,
+        purchaseState: PurchaseState,
+        isPendingForProduct: Bool = true
+    ) -> PurchaseState {
         if purchaseState == .inProgress { return .inProgress }
-        if entitlementState == .active { return .purchased }
-        if purchaseState == .pending { return .pending }
-        switch entitlementState {
-        case .active: return .purchased
-        case .inactive: return .notPurchased
-        case .checking, .unavailable: return .unknown
+        if entitlementState == .active
+            || appleEntitlementState == .active
+            || externalEntitlementState == .active {
+            return .purchased
+        }
+        if purchaseState == .pending && isPendingForProduct { return .pending }
+        switch appleEntitlementState {
+        case .active:
+            return .purchased
+        case .inactive:
+            switch externalEntitlementState {
+            case .active:
+                return .purchased
+            case .inactive, .unavailable:
+                return .notPurchased
+            case .checking:
+                return .unknown
+            }
+        case .checking, .unavailable:
+            return .unknown
         }
     }
 }
@@ -214,7 +244,10 @@ fileprivate struct PurchaseOptionVersionView: View {
         let presentationState = product.type == .autoRenewable
             ? SubscriptionPurchasePolicy.presentationState(
                 entitlementState: storeViewModel.entitlementState,
-                purchaseState: purchaseState
+                appleEntitlementState: storeViewModel.effectiveAppleEntitlementState,
+                externalEntitlementState: storeViewModel.effectiveExternalEntitlementState,
+                purchaseState: purchaseState,
+                isPendingForProduct: storeViewModel.isPurchasePending(for: product.id)
             )
             : purchaseState
         let isPurchaseActive = product.type == .autoRenewable
