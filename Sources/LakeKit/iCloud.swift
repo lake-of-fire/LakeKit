@@ -116,7 +116,6 @@ public struct ICloudStatusReaderModifier: ViewModifier {
     
     private func updateZonesAccessibility() async {
         let databases = cloudKitSynchronizers.compactMap { $0.database as? DefaultCloudKitDatabaseAdapter }
-        guard !databases.isEmpty else { return }
 
         var accumulator = ICloudZoneAccessibilityAccumulator()
         for db in databases {
