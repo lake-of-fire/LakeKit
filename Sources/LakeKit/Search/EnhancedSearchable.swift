@@ -52,6 +52,48 @@ enum EnhancedSearchablePlatformPolicy {
         hasPresentationBinding
 #endif
     }
+
+    static var supportsNativePresentationBinding: Bool {
+        if #available(iOS 17, macOS 14, *) {
+            return true
+        }
+        return false
+    }
+
+    static func enforcesPresentationForRequests(
+        placement: EnhancedSearchPlacement,
+        canHide: Bool,
+        supportsNativePresentationBinding: Bool = supportsNativePresentationBinding
+    ) -> Bool {
+        guard canHide else { return false }
+        switch placement {
+        case .contentTop:
+            return true
+        case .native:
+            return supportsNativePresentationBinding
+        }
+    }
+
+    static func admitsRequest(
+        isVisible: Bool,
+        isCurrentChange: Bool,
+        matchesCurrentText: Bool,
+        placement: EnhancedSearchPlacement,
+        canHide: Bool,
+        isPresented: Bool,
+        text: String,
+        supportsNativePresentationBinding: Bool = supportsNativePresentationBinding
+    ) -> Bool {
+        guard isVisible, isCurrentChange, matchesCurrentText else { return false }
+        guard enforcesPresentationForRequests(
+            placement: placement,
+            canHide: canHide,
+            supportsNativePresentationBinding: supportsNativePresentationBinding
+        ) else {
+            return true
+        }
+        return isPresented || text.isEmpty
+    }
 }
 
 @MainActor
@@ -351,8 +393,15 @@ public struct EnhancedSearchableModifier: ViewModifier {
         let coordinator = searchCoordinator ?? EnhancedSearchRequestCoordinator()
         if searchCoordinator == nil { searchCoordinator = coordinator }
         coordinator.schedule(searchText: text, admitsRequest: {
-            isVisible && changeID == searchChangeID && text == searchText
-                && (!canHide || isPresented || text.isEmpty)
+            EnhancedSearchablePlatformPolicy.admitsRequest(
+                isVisible: isVisible,
+                isCurrentChange: changeID == searchChangeID,
+                matchesCurrentText: text == searchText,
+                placement: placement,
+                canHide: canHide,
+                isPresented: isPresented,
+                text: text
+            )
         }, searchAction: searchAction)
     }
 }

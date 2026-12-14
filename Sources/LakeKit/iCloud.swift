@@ -89,6 +89,7 @@ public struct ICloudStatusReaderModifier: ViewModifier {
                 updateStatus()
             }
             .environment(\.iCloudSyncStateSummary, iCloudSyncStateSummary)
+            .environment(\.iCloudSyncError, iCloudSyncError)
             .environment(\.isICloudSyncActive, isICloudSyncActive)
     }
     
@@ -114,16 +115,41 @@ public struct ICloudStatusReaderModifier: ViewModifier {
     }
     
     private func updateZonesAccessibility() async {
-        for db in cloudKitSynchronizers.compactMap({ $0.database as? DefaultCloudKitDatabaseAdapter }) {
+        let databases = cloudKitSynchronizers.compactMap { $0.database as? DefaultCloudKitDatabaseAdapter }
+        guard !databases.isEmpty else { return }
+
+        var accumulator = ICloudZoneAccessibilityAccumulator()
+        for db in databases {
             do {
-                try await db.database.allRecordZones()
-                isAccessingZones = true
-                zonesError = nil
+                _ = try await db.database.allRecordZones()
+                accumulator.recordSuccess()
             } catch {
-                isAccessingZones = false
-                zonesError = error
+                accumulator.recordFailure(error)
             }
         }
+        isAccessingZones = accumulator.isAccessingZones
+        zonesError = accumulator.firstError
+    }
+}
+
+struct ICloudZoneAccessibilityAccumulator {
+    private(set) var checkedCount = 0
+    private(set) var firstError: Error?
+
+    mutating func recordSuccess() {
+        checkedCount += 1
+    }
+
+    mutating func recordFailure(_ error: Error) {
+        checkedCount += 1
+        if firstError == nil {
+            firstError = error
+        }
+    }
+
+    var isAccessingZones: Bool? {
+        guard checkedCount > 0 else { return nil }
+        return firstError == nil
     }
 }
 

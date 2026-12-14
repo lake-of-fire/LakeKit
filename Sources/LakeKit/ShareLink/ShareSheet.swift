@@ -122,7 +122,13 @@ private extension ShareSheet {
             didSet { updateItem() }
         }
 
+        override func viewDidAppear(_ animated: Bool) {
+            super.viewDidAppear(animated)
+            updateItem()
+        }
+
         func updateItem() {
+            guard isViewLoaded, view.window != nil else { return }
             let oldItem = previousItem
             let newItem = item.wrappedValue
             previousItem = newItem
@@ -168,11 +174,14 @@ private extension ShareSheet {
 
         private func dismissController() {
             guard let controller else { return }
+            self.controller = nil
             controller.presentingViewController?.dismiss(animated: true)
         }
 
         func presentationControllerDidDismiss(_ presentationController: UIPresentationController) {
-            dismissController()
+            previousItem = nil
+            controller = nil
+            item.wrappedValue = nil
         }
     }
 }

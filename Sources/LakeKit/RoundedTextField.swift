@@ -118,7 +118,7 @@ public struct RoundedTextField: View {
             
 #if os(iOS)
             TextField("", text: $text, prompt: Text(placeholder) .accessibilityLabel(placeholder) .foregroundColor(.secondary))
-                .introspect(.textField, on: .iOS(.v16...)) { textField in
+                .introspect(.textField, on: .iOS(.v15...)) { textField in
                     if introspectedTextField !== textField {
                         Task { @MainActor in
                             guard introspectedTextField !== textField else { return }

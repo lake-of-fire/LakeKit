@@ -4,6 +4,9 @@ import Dispatch
 import StoreHelper
 import BigSyncKit
 import RealmSwift
+#if canImport(Translation)
+import Translation
+#endif
 @testable import RealmSwiftGaps
 @testable import LakeKit
 
@@ -773,5 +776,96 @@ final class StoreSubscriptionRefreshTests: XCTestCase {
             faq: [:], isSubscribedFromElsewhereCallback: externalStatus,
             subscriptionDefaults: defaults
         )
+    }
+}
+
+final class RecentLogsTextTests: XCTestCase {
+    func testMultiFileUTF8SplitPreservesNewestLogAndTrimsContinuationBytes() {
+        let newestLog = "default-log-line\n" // 17 bytes
+        let rotatedLog = "あいうえお" // 15 bytes (3 bytes per character)
+
+        // Remaining budget for rotatedLog is 5 bytes: splits "え" leaving 2 continuation bytes + "お" (3 bytes)
+        let result = recentLogsText(from: [newestLog, rotatedLog], byteLimit: 22)
+
+        XCTAssertEqual(
+            result,
+            "Logs truncated to the most recent 1 MiB for email.\n\ndefault-log-line\nお"
+        )
+    }
+
+    func testFourByteEmojiSplitTrimsUpToThreeContinuationBytes() {
+        let log = "😀漢字" // 4 + 3 + 3 = 10 bytes
+        // 9 bytes drops the leading byte of 😀, leaving 3 continuation bytes + 漢字
+        let result = recentLogsText(from: [log], byteLimit: 9)
+
+        XCTAssertEqual(
+            result,
+            "Logs truncated to the most recent 1 MiB for email.\n\n漢字"
+        )
+    }
+
+    func testEmptyOrZeroLimitReturnsEmptyString() {
+        XCTAssertEqual(recentLogsText(from: [], byteLimit: 1024), "")
+        XCTAssertEqual(recentLogsText(from: ["abc"], byteLimit: 0), "")
+    }
+}
+
+final class ICloudZoneAccessibilityAccumulatorTests: XCTestCase {
+    private enum SampleZoneError: Error, Equatable {
+        case firstFailure
+        case secondFailure
+    }
+
+    func testLaterSuccessDoesNotClearEarlierZoneError() {
+        var accumulator = ICloudZoneAccessibilityAccumulator()
+        accumulator.recordFailure(SampleZoneError.firstFailure)
+        accumulator.recordSuccess()
+
+        XCTAssertEqual(accumulator.isAccessingZones, false)
+        XCTAssertEqual(accumulator.firstError as? SampleZoneError, .firstFailure)
+    }
+
+    func testAllSuccessesReportAccessibleWithNoError() {
+        var accumulator = ICloudZoneAccessibilityAccumulator()
+        accumulator.recordSuccess()
+        accumulator.recordSuccess()
+
+        XCTAssertEqual(accumulator.isAccessingZones, true)
+        XCTAssertNil(accumulator.firstError)
+    }
+
+    func testNoChecksReportNilAccessibility() {
+        let accumulator = ICloudZoneAccessibilityAccumulator()
+        XCTAssertNil(accumulator.isAccessingZones)
+        XCTAssertNil(accumulator.firstError)
+    }
+}
+
+final class BatchedTranslationRequestTests: XCTestCase {
+    func testUpdatingConfigurationAndInvalidatingPreserveRequests() {
+        let sampleRequest = TranslationRequest(textToTranslate: "日本語") { _ in }
+        var batch = BatchedTranslationRequest(
+            translationTaskConfiguration: "initial",
+            requests: [sampleRequest]
+        )
+
+        batch.translationTaskConfiguration = "updated"
+        XCTAssertEqual(batch.requests.count, 1)
+        XCTAssertFalse(batch.isEmpty)
+
+#if canImport(Translation)
+        if #available(iOS 18, macOS 15, macCatalyst 26, *) {
+            var sessionBatch = BatchedTranslationRequest(
+                translationTaskConfiguration: TranslationSession.Configuration.japaneseToCurrentLanguage,
+                requests: [sampleRequest]
+            )
+            sessionBatch.invalidate()
+            XCTAssertEqual(sessionBatch.requests.count, 1)
+            XCTAssertEqual(sessionBatch.requests.first?.textToTranslate, "日本語")
+        }
+#endif
+
+        batch.removeAll()
+        XCTAssertTrue(batch.isEmpty)
     }
 }

@@ -943,7 +943,7 @@ struct OnboardingCardsView<CardContent: View, RequiredActionContent: View>: View
             EmptyView()
         } else if isShowingFullScreenIntro {
             introTopChrome
-        } else if #available(iOS 17, macOS 14, *) {
+        } else {
             ZStack(alignment: .leading) {
                 PageNavigator(scrolledID: $scrolledID, cards: cards) { id in
                     selectCard(id)
@@ -1032,6 +1032,9 @@ struct OnboardingCardsView<CardContent: View, RequiredActionContent: View>: View
                     .shadow(color: .black.opacity(0.74), radius: 18, y: 5)
             }
         }
+        .onPreferenceChange(IntroFeatureRowWidthPreferenceKey.self) { width in
+            introFeatureRowWidth = min(width.rounded(.up), 560)
+        }
         .frame(maxWidth: 560, alignment: .leading)
         .padding(.horizontal, 24)
     }
@@ -1074,9 +1077,6 @@ struct OnboardingCardsView<CardContent: View, RequiredActionContent: View>: View
         }
         .environment(\.colorScheme, .dark)
         .animation(reduceMotion ? nil : .movingParts.easeInExponential(duration: 0.64), value: introReveal.visibleFeatureCount)
-        .onPreferenceChange(IntroFeatureRowWidthPreferenceKey.self) { width in
-            introFeatureRowWidth = min(width.rounded(.up), 560)
-        }
         .frame(maxWidth: 560, alignment: .leading)
     }
 
@@ -1417,23 +1417,24 @@ struct OnboardingCardsView<CardContent: View, RequiredActionContent: View>: View
         introReveal.isPrimaryButtonVisible = false
         introReveal.isPrimaryButtonGlowing = false
         introReveal.titleShineCount = 0
-        guard featureCount > 0 else { return }
         introFeatureAnimationTask = Task { @MainActor in
             try? await Task.sleep(nanoseconds: 700_000_000)
             guard !Task.isCancelled else { return }
             introReveal.titleShineCount += 1
 
-            try? await Task.sleep(nanoseconds: 300_000_000)
-            guard !Task.isCancelled else { return }
+            if featureCount > 0 {
+                try? await Task.sleep(nanoseconds: 300_000_000)
+                guard !Task.isCancelled else { return }
 
-            for count in 1...featureCount {
-                withAnimation(.movingParts.easeInExponential(duration: 0.64)) {
-                    introReveal.visibleFeatureCount = count
-                }
+                for count in 1...featureCount {
+                    withAnimation(.movingParts.easeInExponential(duration: 0.64)) {
+                        introReveal.visibleFeatureCount = count
+                    }
 
-                if count < featureCount {
-                    try? await Task.sleep(nanoseconds: 200_000_000)
-                    guard !Task.isCancelled else { return }
+                    if count < featureCount {
+                        try? await Task.sleep(nanoseconds: 200_000_000)
+                        guard !Task.isCancelled else { return }
+                    }
                 }
             }
 

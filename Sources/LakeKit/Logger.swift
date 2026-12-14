@@ -150,12 +150,9 @@ public final class Logger: @unchecked Sendable /*: ObservableObject*/ {
         if DispatchQueue.getSpecific(key: fileIOQueueKey) != nil {
             return try work()
         }
-        if Thread.isMainThread {
-            return try fileIOQueue.sync {
-                try work()
-            }
+        return try fileIOQueue.sync {
+            try work()
         }
-        return try work()
     }
 
     // This method throws in theory, but not in practice.
@@ -332,6 +329,7 @@ public class LoggingViewModel: ObservableObject {
     @Published public var logsZIPArchive: ZIPArchive?
     @Published public var emailLogsZIPArchive: ZIPArchive?
     @Published private var loadTask: Task<Void, Error>? = nil
+    private var loadToken: UUID?
     
     private let logger: Logger
     
@@ -354,6 +352,8 @@ public class LoggingViewModel: ObservableObject {
     
     public func load() async {
         loadTask?.cancel()
+        let token = UUID()
+        loadToken = token
         
         let logger = self.logger
         let newTask = Task.detached(priority: .utility) {
@@ -371,27 +371,14 @@ public class LoggingViewModel: ObservableObject {
             }
             let logsText = fileContents.joined(separator: "\n\n")
             
-            //            let clippedReversedFileContents = logs.compactMap { log -> String? in
-            //                guard let content = try? String(contentsOf: log.url)
-            //                    .split(separator: "\n")
-            //                    .suffix(2000)
-            //                    .reversed()
-            //                    .joined(separator: "\n") else { return nil }
-            //                if logsCount == 1 {
-            //                    return content
-            //                }
-            //                return "LOG: \(log.name) (\(log.url.lastPathComponent))\n\n" + content
-            //            }
-            //            let clippedReversedLogsText = clippedReversedFileContents.joined(separator: "\n\n")
             let clippedLogsText = String(logsText.suffix(Int((0.75 * Double(1_024 * 1_024)).rounded())))
             
             try await { @MainActor [weak self] in
-                guard let self else { return }
+                guard let self, self.loadToken == token else { return }
                 try Task.checkCancellation()
                 self.logs = logs
                 self.logsText = logsText
                 self.clippedLogsText = clippedLogsText
-                //                self.clippedReversedLogsText = clippedReversedLogsText
             }()
             
             do {
@@ -402,11 +389,13 @@ public class LoggingViewModel: ObservableObject {
                     logsText: recentLogsText(from: fileContents, byteLimit: 1_024 * 1_024)
                 )
                 try await { @MainActor [weak self] in
-                    guard let self else { return }
+                    guard let self, self.loadToken == token else { return }
                     try Task.checkCancellation()
                     self.logsZIPArchive = archive
                     self.emailLogsZIPArchive = emailArchive
                 }()
+            } catch is CancellationError {
+                return
             } catch {
                 Logger.shared.logger.error("LoggingViewModel error: \(error)")
             }
@@ -414,27 +403,44 @@ public class LoggingViewModel: ObservableObject {
         
         loadTask = newTask
         try? await newTask.value
-        loadTask = nil
+        if loadToken == token {
+            loadTask = nil
+        }
     }
 }
 
-private func recentLogsText(from newestFirstLogContents: [String], byteLimit: Int) -> String {
-    let recentLogData = newestFirstLogContents.reduce(into: Data()) { result, logText in
-        guard result.count < byteLimit else { return }
-        let remainingByteCount = byteLimit - result.count
+func recentLogsText(from newestFirstLogContents: [String], byteLimit: Int) -> String {
+    guard byteLimit > 0 else { return "" }
+
+    var remainingByteCount = byteLimit
+    var decodedSegments: [String] = []
+    decodedSegments.reserveCapacity(newestFirstLogContents.count)
+
+    for logText in newestFirstLogContents {
+        guard remainingByteCount > 0 else { break }
         let logData = Data(logText.utf8)
-        result.append(logData.suffix(remainingByteCount))
-    }
-    guard !recentLogData.isEmpty else { return "" }
-    
-    var suffixData = recentLogData
-    while !suffixData.isEmpty {
-        if let text = String(data: suffixData, encoding: .utf8) {
-            return "Logs truncated to the most recent 1 MiB for email.\n\n\(text)"
+        guard !logData.isEmpty else { continue }
+
+        let hitLimit = logData.count >= remainingByteCount
+        var slice = logData.suffix(remainingByteCount)
+        var trimmedContinuationBytes = 0
+        while trimmedContinuationBytes < 3, let firstByte = slice.first, (firstByte & 0xC0) == 0x80 {
+            slice = slice.dropFirst()
+            trimmedContinuationBytes += 1
         }
-        suffixData.removeFirst()
+
+        if !slice.isEmpty, let decoded = String(data: Data(slice), encoding: .utf8) {
+            decodedSegments.append(decoded)
+            remainingByteCount -= slice.count
+        }
+        if hitLimit {
+            break
+        }
     }
-    return ""
+
+    let combinedText = decodedSegments.joined()
+    guard !combinedText.isEmpty else { return "" }
+    return "Logs truncated to the most recent 1 MiB for email.\n\n\(combinedText)"
 }
 
 private func makeLogsZIPArchive(title: String, logsText: String) throws -> ZIPArchive {
