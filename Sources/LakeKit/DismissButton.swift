@@ -112,40 +112,24 @@ public struct DismissButton: View {
     }
 }
 
-public struct BaseDismissButtonStyle: DismissButtonStyle {
-    private let systemImageName: String
-    private let fill: Bool
-    private let glassEffect: Bool
-    private let colorScheme: ColorScheme
-    private let controlSize: ControlSize
-    
+private struct BaseDismissButtonView: View {
+    let systemImageName: String
+    let fill: Bool
+    let glassEffect: Bool
+    let colorScheme: ColorScheme
+    let controlSize: ControlSize
+    let isPressed: Bool
+
     @State private var isHovered = false
-    
-    public init(
-        systemImageName: String,
-        fill: Bool,
-        glassEffect: Bool,
-        colorScheme: ColorScheme,
-        controlSize: ControlSize
-    ) {
-        self.systemImageName = systemImageName
-        self.fill = fill
-        self.glassEffect = glassEffect
-        self.colorScheme = colorScheme
-        self.controlSize = controlSize
-    }
-    
+
     private var fontSize: CGFloat {
 #if os(iOS)
-//        return circleSize * 0.44
         return circleSize * 0.4
-//        return circleSize * 0.34
 #else
         return circleSize * 0.46875
-//        return circleSize * 0.4
 #endif
     }
-    
+
     private var circleSize: CGFloat {
         var size: CGFloat
 #if os(iOS)
@@ -161,15 +145,15 @@ public struct BaseDismissButtonStyle: DismissButtonStyle {
         case .regular:
             return size
         case .small:
-            return size * 1 //0.85
+            return size * 1
         case .mini:
-            return size * 1 //0.85
+            return size * 1
         @unknown default:
             return size
         }
     }
-    
-    public func makeBody(configuration: Configuration) -> some View {
+
+    var body: some View {
         if #available(iOS 26, macOS 26, *), glassEffect {
             ZStack {
                 Circle()
@@ -185,7 +169,7 @@ public struct BaseDismissButtonStyle: DismissButtonStyle {
                     )
                 Image(systemName: systemImageName)
                     .font(.system(size: fontSize, weight: .bold, design: .rounded))
-                    .foregroundStyle(Color.primary.opacity(configuration.isPressed ? 0.6 : 0.9))
+                    .foregroundStyle(Color.primary.opacity(isPressed ? 0.6 : 0.9))
             }
             .contentShape(.circle)
         } else if #available(iOS 26, macOS 26, *) {
@@ -199,15 +183,48 @@ public struct BaseDismissButtonStyle: DismissButtonStyle {
                 Image(systemName: systemImageName)
                     .font(.system(size: fontSize, weight: .bold, design: .rounded))
                     .foregroundColor(Color(white: colorScheme == .dark ? 0.62 : 0.51))
-                    .opacity(configuration.isPressed ? 0.7 : 1)
+                    .opacity(isPressed ? 0.7 : 1)
             }
             .padding(2)
             .contentShape(.circle)
-            .brightness((isHovered && !configuration.isPressed) ? 0.05 : 0)
+            .brightness((isHovered && !isPressed) ? 0.05 : 0)
             .onHover { isHovered in
                 self.isHovered = isHovered
             }
         }
+    }
+}
+
+public struct BaseDismissButtonStyle: DismissButtonStyle {
+    private let systemImageName: String
+    private let fill: Bool
+    private let glassEffect: Bool
+    private let colorScheme: ColorScheme
+    private let controlSize: ControlSize
+
+    public init(
+        systemImageName: String,
+        fill: Bool,
+        glassEffect: Bool,
+        colorScheme: ColorScheme,
+        controlSize: ControlSize
+    ) {
+        self.systemImageName = systemImageName
+        self.fill = fill
+        self.glassEffect = glassEffect
+        self.colorScheme = colorScheme
+        self.controlSize = controlSize
+    }
+
+    public func makeBody(configuration: Configuration) -> some View {
+        BaseDismissButtonView(
+            systemImageName: systemImageName,
+            fill: fill,
+            glassEffect: glassEffect,
+            colorScheme: colorScheme,
+            controlSize: controlSize,
+            isPressed: configuration.isPressed
+        )
     }
 }
 
@@ -230,13 +247,14 @@ public struct XMarkDismissButtonStyle: DismissButtonStyle {
     }
     
     public func makeBody(configuration: Configuration) -> some View {
-        BaseDismissButtonStyle(
+        BaseDismissButtonView(
             systemImageName: "xmark",
             fill: fill,
             glassEffect: glassEffect,
             colorScheme: colorScheme,
-            controlSize: controlSize
-        ).makeBody(configuration: configuration)
+            controlSize: controlSize,
+            isPressed: configuration.isPressed
+        )
     }
 }
 
@@ -259,12 +277,13 @@ public struct ChevronDismissButtonStyle: DismissButtonStyle {
     }
     
     public func makeBody(configuration: Configuration) -> some View {
-        BaseDismissButtonStyle(
+        BaseDismissButtonView(
             systemImageName: "chevron.down",
             fill: fill,
             glassEffect: glassEffect,
             colorScheme: colorScheme,
-            controlSize: controlSize
-        ).makeBody(configuration: configuration)
+            controlSize: controlSize,
+            isPressed: configuration.isPressed
+        )
     }
 }

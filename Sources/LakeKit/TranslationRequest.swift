@@ -22,11 +22,7 @@ public extension TranslationSession.Configuration {
 }
 
 public struct BatchedTranslationRequest {
-    public var translationTaskConfiguration: Any {
-        willSet {
-            removeAll()
-        }
-    }
+    public var translationTaskConfiguration: Any
     public var requests: [TranslationRequest]
     
     public init(translationTaskConfiguration: Any, requests: [TranslationRequest]) {
@@ -52,7 +48,7 @@ public struct BatchedTranslationRequest {
         if #available(iOS 18, macOS 15, macCatalyst 26, *) {
             guard var configuration = (translationTaskConfiguration as? TranslationSession.Configuration) else { return }
             configuration.invalidate()
-            translationTaskConfiguration = configuration // Necessary?
+            translationTaskConfiguration = configuration
         }
     }
     

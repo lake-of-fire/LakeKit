@@ -1,3 +1,6 @@
+#if canImport(Translation)
+import Translation
+#endif
 import XCTest
 import Combine
 import Dispatch
@@ -1118,5 +1121,65 @@ final class OnboardingReplayRequestsTests: XCTestCase {
         XCTAssertFalse(presentation.didDismiss(replayRequestID: nil))
         XCTAssertFalse(presentation.isReplay)
         XCTAssertTrue(presentation.allowsAutomaticRefresh(replayRequestID: nil))
+    }
+}
+
+final class ICloudZoneAccessibilityAccumulatorTests: XCTestCase {
+    private enum SampleZoneError: Error, Equatable {
+        case firstFailure
+        case secondFailure
+    }
+
+    func testLaterSuccessDoesNotClearEarlierZoneError() {
+        var accumulator = ICloudZoneAccessibilityAccumulator()
+        accumulator.recordFailure(SampleZoneError.firstFailure)
+        accumulator.recordSuccess()
+
+        XCTAssertEqual(accumulator.isAccessingZones, false)
+        XCTAssertEqual(accumulator.firstError as? SampleZoneError, .firstFailure)
+    }
+
+    func testAllSuccessesReportAccessibleWithNoError() {
+        var accumulator = ICloudZoneAccessibilityAccumulator()
+        accumulator.recordSuccess()
+        accumulator.recordSuccess()
+
+        XCTAssertEqual(accumulator.isAccessingZones, true)
+        XCTAssertNil(accumulator.firstError)
+    }
+
+    func testNoChecksReportNilAccessibility() {
+        let accumulator = ICloudZoneAccessibilityAccumulator()
+        XCTAssertNil(accumulator.isAccessingZones)
+        XCTAssertNil(accumulator.firstError)
+    }
+}
+
+final class BatchedTranslationRequestTests: XCTestCase {
+    func testUpdatingConfigurationAndInvalidatingPreserveRequests() {
+        let sampleRequest = TranslationRequest(textToTranslate: "日本語") { _ in }
+        var batch = BatchedTranslationRequest(
+            translationTaskConfiguration: "initial",
+            requests: [sampleRequest]
+        )
+
+        batch.translationTaskConfiguration = "updated"
+        XCTAssertEqual(batch.requests.count, 1)
+        XCTAssertFalse(batch.isEmpty)
+
+#if canImport(Translation)
+        if #available(iOS 18, macOS 15, macCatalyst 26, *) {
+            var sessionBatch = BatchedTranslationRequest(
+                translationTaskConfiguration: TranslationSession.Configuration.japaneseToCurrentLanguage,
+                requests: [sampleRequest]
+            )
+            sessionBatch.invalidate()
+            XCTAssertEqual(sessionBatch.requests.count, 1)
+            XCTAssertEqual(sessionBatch.requests.first?.textToTranslate, "日本語")
+        }
+#endif
+
+        batch.removeAll()
+        XCTAssertTrue(batch.isEmpty)
     }
 }
