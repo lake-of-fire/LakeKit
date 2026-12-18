@@ -1,5 +1,5 @@
 {
-  "originHash" : "ff18e3e93caa35e8752d4934ef99e013dff2a674be4932c86356ebc69f685d39",
+  "originHash" : "760aaf58c0e73445e8f53dd51aae321e438cc8ff37528a5680f4a565f91c4ece",
   "pins" : [
     {
       "identity" : "bettersafariview2",
@@ -8,15 +8,6 @@
       "state" : {
         "branch" : "main",
         "revision" : "4e0f3af7787296e73e6b68499f7d78441b798649"
-      }
-    },
-    {
-      "identity" : "brotli",
-      "kind" : "remoteSourceControl",
-      "location" : "https://github.com/NghiaTranUIT/Brotli.git",
-      "state" : {
-        "branch" : "master",
-        "revision" : "57aae2129a6d5e56a6476b1a3891ed7049bc0a9a"
       }
     },
     {
@@ -140,7 +131,7 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/aehlke/realm-core.git",
       "state" : {
-        "revision" : "33d180057a8047da465fea0ab1c122514cbaf599"
+        "revision" : "068bcb1f46c30cbd6a92bc3a32835f2226b3e1d2"
       }
     },
     {
@@ -148,7 +139,7 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/aehlke/realm-swift.git",
       "state" : {
-        "revision" : "ea971ea2975f9e3cb2cce5ae9339db51e65f2191"
+        "revision" : "0009e696df500fc369f6de00a2e85cbbca6d9d42"
       }
     },
     {
@@ -170,24 +161,6 @@
       }
     },
     {
-      "identity" : "swift-algorithms",
-      "kind" : "remoteSourceControl",
-      "location" : "https://github.com/apple/swift-algorithms.git",
-      "state" : {
-        "branch" : "main",
-        "revision" : "0b4376902cfc3901c496a79f2cb70f1ffd583fff"
-      }
-    },
-    {
-      "identity" : "swift-async-algorithms",
-      "kind" : "remoteSourceControl",
-      "location" : "https://github.com/apple/swift-async-algorithms",
-      "state" : {
-        "revision" : "9d349bcc328ac3c31ce40e746b5882742a0d1272",
-        "version" : "1.1.3"
-      }
-    },
-    {
       "identity" : "swift-collections",
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/apple/swift-collections.git",
@@ -203,15 +176,6 @@
       "state" : {
         "branch" : "main",
         "revision" : "d5dbc04d530c510eb4e9072c4958c511e612b2b1"
-      }
-    },
-    {
-      "identity" : "swift-numerics",
-      "kind" : "remoteSourceControl",
-      "location" : "https://github.com/apple/swift-numerics.git",
-      "state" : {
-        "revision" : "0c0290ff6b24942dadb83a929ffaaa1481df04a2",
-        "version" : "1.1.1"
       }
     },
     {
