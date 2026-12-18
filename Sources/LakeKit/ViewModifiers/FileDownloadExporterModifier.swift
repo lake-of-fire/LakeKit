@@ -48,6 +48,7 @@ public struct FileDownloadExporterModifier: ViewModifier {
                     cancelButtonTitle: cancelButtonTitle,
                     errorTitle: errorTitle
                 ) {
+                    guard request?.id == item.id else { return }
                     request = nil
                     onCompletion?()
                 }
@@ -84,7 +85,6 @@ private struct FileDownloadExporterSheet: View {
     
     @State private var exporterDocument: TemporaryDownloadedFileDocument?
     @State private var downloadTask: Task<Void, Never>?
-    @State private var deferredDismissTask: Task<Void, Never>?
     @State private var isFileExporterPresented = false
     @State private var errorMessage: String?
     @State private var didComplete = false
@@ -142,20 +142,8 @@ private struct FileDownloadExporterSheet: View {
                     finishAndDismiss()
                 }
                 .onChange(of: isFileExporterPresented) { presented in
-                    if presented {
-                        deferredDismissTask?.cancel()
-                        deferredDismissTask = nil
-                    } else if !didComplete {
-                        // SwiftUI flips `isPresented` to false as soon as the save panel
-                        // dismisses, before `fileExporter` finishes writing and invoking
-                        // its completion handler. Delay fallback cleanup so a normal save
-                        // is never raced, while cancellations that omit completion still dismiss.
-                        deferredDismissTask?.cancel()
-                        deferredDismissTask = Task { @MainActor in
-                            try? await Task.sleep(nanoseconds: 500_000_000)
-                            guard !Task.isCancelled, !didComplete, !isFileExporterPresented else { return }
-                            finishAndDismiss()
-                        }
+                    if !presented {
+                        finishAndDismiss()
                     }
                 }
         }
@@ -199,11 +187,8 @@ private struct FileDownloadExporterSheet: View {
     }
     
     private func cleanupIfNeeded() {
-        deferredDismissTask?.cancel()
-        deferredDismissTask = nil
         downloadTask?.cancel()
         downloadTask = nil
-        exporterDocument?.cleanup()
         exporterDocument = nil
     }
 }
@@ -212,12 +197,20 @@ private struct TemporaryDownloadedFileDocument: FileDocument {
     static var readableContentTypes: [UTType] { [] }
     static var writableContentTypes: [UTType] { [.data] }
     
-    var fileURL: URL
-    private let cleanupDirectoryURL: URL
+    // SwiftUI can retain a copy for writing after it clears isPresented.
+    // Keep the download alive until the last document copy is released.
+    private final class Directory: Sendable {
+        let url: URL
+        init(url: URL) { self.url = url }
+        deinit { try? FileManager.default.removeItem(at: url) }
+    }
+
+    private let fileURL: URL
+    private let directory: Directory
     
-    init(fileURL: URL, cleanupDirectoryURL: URL) {
+    private init(fileURL: URL, directory: Directory) {
         self.fileURL = fileURL
-        self.cleanupDirectoryURL = cleanupDirectoryURL
+        self.directory = directory
     }
     
     init(configuration: ReadConfiguration) throws {
@@ -225,11 +218,7 @@ private struct TemporaryDownloadedFileDocument: FileDocument {
     }
     
     func fileWrapper(configuration: WriteConfiguration) throws -> FileWrapper {
-        try FileWrapper(url: fileURL, options: .immediate)
-    }
-    
-    func cleanup() {
-        try? FileManager.default.removeItem(at: cleanupDirectoryURL)
+        try withExtendedLifetime(directory) { try FileWrapper(url: fileURL, options: .immediate) }
     }
     
     static func prepare(for request: FileDownloadExportRequest) async throws -> TemporaryDownloadedFileDocument {
@@ -237,11 +226,9 @@ private struct TemporaryDownloadedFileDocument: FileDocument {
         let workingDirectory = FileManager.default.temporaryDirectory
             .appendingPathComponent("FileDownloadExporter-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: workingDirectory, withIntermediateDirectories: true)
-        let destinationURL = workingDirectory.appendingPathComponent(request.defaultFilename)
-        if FileManager.default.fileExists(atPath: destinationURL.path) {
-            try FileManager.default.removeItem(at: destinationURL)
-        }
+        let directory = Directory(url: workingDirectory)
+        let destinationURL = workingDirectory.appendingPathComponent("download")
         try FileManager.default.moveItem(at: temporaryURL, to: destinationURL)
-        return TemporaryDownloadedFileDocument(fileURL: destinationURL, cleanupDirectoryURL: workingDirectory)
+        return TemporaryDownloadedFileDocument(fileURL: destinationURL, directory: directory)
     }
 }
