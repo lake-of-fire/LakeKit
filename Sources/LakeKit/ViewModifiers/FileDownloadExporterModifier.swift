@@ -48,6 +48,7 @@ public struct FileDownloadExporterModifier: ViewModifier {
                     cancelButtonTitle: cancelButtonTitle,
                     errorTitle: errorTitle
                 ) {
+                    guard request?.id == item.id else { return }
                     request = nil
                     onCompletion?()
                 }
@@ -116,6 +117,8 @@ private struct FileDownloadExporterSheet: View {
             } else {
                 $0
             }
+#elseif os(macOS)
+            $0.frame(minWidth: 280, idealWidth: 320, minHeight: 130)
 #else
             $0
 #endif
@@ -186,7 +189,6 @@ private struct FileDownloadExporterSheet: View {
     private func cleanupIfNeeded() {
         downloadTask?.cancel()
         downloadTask = nil
-        exporterDocument?.cleanup()
         exporterDocument = nil
     }
 }
@@ -195,12 +197,20 @@ private struct TemporaryDownloadedFileDocument: FileDocument {
     static var readableContentTypes: [UTType] { [] }
     static var writableContentTypes: [UTType] { [.data] }
     
-    var fileURL: URL
-    private let cleanupDirectoryURL: URL
+    // SwiftUI can retain a copy for writing after it clears isPresented.
+    // Keep the download alive until the last document copy is released.
+    private final class Directory: Sendable {
+        let url: URL
+        init(url: URL) { self.url = url }
+        deinit { try? FileManager.default.removeItem(at: url) }
+    }
+
+    private let fileURL: URL
+    private let directory: Directory
     
-    init(fileURL: URL, cleanupDirectoryURL: URL) {
+    private init(fileURL: URL, directory: Directory) {
         self.fileURL = fileURL
-        self.cleanupDirectoryURL = cleanupDirectoryURL
+        self.directory = directory
     }
     
     init(configuration: ReadConfiguration) throws {
@@ -208,11 +218,7 @@ private struct TemporaryDownloadedFileDocument: FileDocument {
     }
     
     func fileWrapper(configuration: WriteConfiguration) throws -> FileWrapper {
-        try FileWrapper(url: fileURL, options: .immediate)
-    }
-    
-    func cleanup() {
-        try? FileManager.default.removeItem(at: cleanupDirectoryURL)
+        try withExtendedLifetime(directory) { try FileWrapper(url: fileURL, options: .immediate) }
     }
     
     static func prepare(for request: FileDownloadExportRequest) async throws -> TemporaryDownloadedFileDocument {
@@ -220,11 +226,9 @@ private struct TemporaryDownloadedFileDocument: FileDocument {
         let workingDirectory = FileManager.default.temporaryDirectory
             .appendingPathComponent("FileDownloadExporter-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: workingDirectory, withIntermediateDirectories: true)
-        let destinationURL = workingDirectory.appendingPathComponent(request.defaultFilename)
-        if FileManager.default.fileExists(atPath: destinationURL.path) {
-            try FileManager.default.removeItem(at: destinationURL)
-        }
+        let directory = Directory(url: workingDirectory)
+        let destinationURL = workingDirectory.appendingPathComponent("download")
         try FileManager.default.moveItem(at: temporaryURL, to: destinationURL)
-        return TemporaryDownloadedFileDocument(fileURL: destinationURL, cleanupDirectoryURL: workingDirectory)
+        return TemporaryDownloadedFileDocument(fileURL: destinationURL, directory: directory)
     }
 }
