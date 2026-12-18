@@ -114,7 +114,6 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/lake-of-fire/PersistedLRUCache.git",
       "state" : {
-        "branch" : "main",
         "revision" : "fc486ae9e566106de8c4a319b012117055791525"
       }
     },
