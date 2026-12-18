@@ -5,23 +5,58 @@ public struct RestorePurchasesButton: View {
     @State private var restoreError: String?
     
     public init() { }
-    
+
+    private var inlineError: String? {
+        guard !storeViewModel.isRestoringPurchases, !storeViewModel.isSubscribed else { return nil }
+        return restoreError ?? storeViewModel.restorePurchasesError
+    }
+
     public var body: some View {
-        Button("Restore Purchases") {
-            Task { @MainActor in
-                // Ignore taps queued before another restore button became disabled.
-                guard !storeViewModel.isRestoringPurchases else { return }
-                restoreError = await storeViewModel.restorePurchases()
+        Group {
+            Button {
+                Task { @MainActor in
+                    // Ignore taps queued before another restore button became disabled.
+                    guard !storeViewModel.isRestoringPurchases else { return }
+                    restoreError = nil
+                    let error = await storeViewModel.restorePurchases()
+                    guard let error else { return }
+                    // Allow AppStore.sync()'s system authentication prompt to finish
+                    // dismissing so UIKit does not silently drop the alert; the inline
+                    // message updates immediately via storeViewModel.restorePurchasesError.
+                    try? await Task.sleep(nanoseconds: 350_000_000)
+                    guard !storeViewModel.isSubscribed,
+                          !storeViewModel.isRestoringPurchases,
+                          storeViewModel.restorePurchasesError == error else { return }
+                    restoreError = error
+                }
+            } label: {
+                if storeViewModel.isRestoringPurchases {
+                    HStack(spacing: 8) {
+                        ProgressView()
+                            .controlSize(.small)
+                        Text("Restoring…")
+                    }
+                } else {
+                    Text("Restore Purchases")
+                }
             }
-        }
-        .disabled(storeViewModel.isRestoringPurchases)
-        .alert("Unable to Restore Purchases", isPresented: Binding(
-            get: { restoreError != nil },
-            set: { if !$0 { restoreError = nil } }
-        )) {
-            Button("OK", role: .cancel) { restoreError = nil }
-        } message: {
-            Text(restoreError ?? "Please try again.")
+            .disabled(storeViewModel.isRestoringPurchases)
+            .alert("Unable to Restore Purchases", isPresented: Binding(
+                get: { restoreError != nil },
+                set: { if !$0 { restoreError = nil } }
+            )) {
+                Button("OK", role: .cancel) { restoreError = nil }
+            } message: {
+                Text(restoreError ?? "Please try again.")
+            }
+
+            if let inlineError {
+                Text(inlineError)
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         }
     }
 }

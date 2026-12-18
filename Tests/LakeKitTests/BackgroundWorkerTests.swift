@@ -18,4 +18,103 @@ final class BackgroundWorkerTests: XCTestCase {
         worker.stop()
         worker.stop()
     }
+
+    func testStartSucceedsWhenDescriptionHasNoPunctuation() {
+        final class PlainDescriptionWorker: BackgroundWorker {
+            override var description: String { "PlainWorker" }
+        }
+
+        let executed = expectation(description: "PlainDescriptionWorker block executes")
+        let worker = PlainDescriptionWorker()
+        worker.start {
+            executed.fulfill()
+        }
+        wait(for: [executed], timeout: 2)
+        worker.stop()
+    }
+
+    func testStopAndRepeatedStartFinishActiveRunLoopThreads() {
+        let firstStarted = expectation(description: "First thread started")
+        let secondStarted = expectation(description: "Second thread started")
+        let lock = NSLock()
+        var firstThread: Thread?
+        var secondThread: Thread?
+
+        let worker = BackgroundWorker()
+        worker.start {
+            RunLoop.current.add(Port(), forMode: .default)
+            lock.lock()
+            firstThread = Thread.current
+            lock.unlock()
+            firstStarted.fulfill()
+        }
+        wait(for: [firstStarted], timeout: 2)
+
+        worker.start {
+            RunLoop.current.add(Port(), forMode: .default)
+            lock.lock()
+            secondThread = Thread.current
+            lock.unlock()
+            secondStarted.fulfill()
+        }
+        wait(for: [secondStarted], timeout: 2)
+
+        let firstFinished = expectation(description: "First thread finishes after restart")
+        DispatchQueue.global().async {
+            let deadline = Date().addingTimeInterval(2)
+            while Date() < deadline {
+                if firstThread?.isFinished == true {
+                    firstFinished.fulfill()
+                    return
+                }
+                Thread.sleep(forTimeInterval: 0.01)
+            }
+        }
+        wait(for: [firstFinished], timeout: 3)
+
+        worker.stop()
+        let secondFinished = expectation(description: "Second thread finishes after stop")
+        DispatchQueue.global().async {
+            let deadline = Date().addingTimeInterval(2)
+            while Date() < deadline {
+                if secondThread?.isFinished == true {
+                    secondFinished.fulfill()
+                    return
+                }
+                Thread.sleep(forTimeInterval: 0.01)
+            }
+        }
+        wait(for: [secondFinished], timeout: 3)
+    }
+
+    func testImmediateStopAndSelfStoppingBlockFinishCleanlyWithoutRetainCycle() {
+        weak var weakWorker: BackgroundWorker?
+        let selfStopped = expectation(description: "Self-stopping block ran and finished")
+        var workerThread: Thread?
+
+        autoreleasepool {
+            let worker = BackgroundWorker()
+            weakWorker = worker
+
+            // Rapid start/stop cycles before the worker thread necessarily attaches its run loop.
+            for _ in 0..<5 {
+                worker.start {}
+                worker.stop()
+            }
+
+            worker.start { [weak worker] in
+                workerThread = Thread.current
+                worker?.stop()
+                selfStopped.fulfill()
+            }
+            wait(for: [selfStopped], timeout: 2)
+        }
+
+        let deadline = Date().addingTimeInterval(2)
+        while Date() < deadline && !(workerThread?.isFinished == true && weakWorker == nil) {
+            Thread.sleep(forTimeInterval: 0.01)
+        }
+        XCTAssertTrue(workerThread?.isFinished == true)
+        XCTAssertNil(weakWorker)
+    }
 }

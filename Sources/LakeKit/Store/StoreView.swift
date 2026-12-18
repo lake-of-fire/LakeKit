@@ -420,7 +420,6 @@ fileprivate struct StoreFooterView: View {
         RestorePurchasesButton()
             .buttonStyle(.clearBordered)
             .foregroundStyle(.secondary)
-            .fixedSize()
 
         HStack(spacing: 20) {
             Link("Terms of Service", destination: storeViewModel.termsOfService)
@@ -831,6 +830,13 @@ public struct StoreView: View {
         }
         .onAppear {
             storeViewModel.clearPendingPurchaseState()
+            if !storeViewModel.isRestoringPurchases {
+                storeViewModel.restorePurchasesError = nil
+            }
+        }
+        .task { @MainActor in
+            guard !storeViewModel.isSubscribed, !storeViewModel.isRestoringPurchases else { return }
+            await storeViewModel.reconcileEntitlements()
         }
         .task(id: storeViewModel.isSubscribed) { @MainActor in
             if storeViewModel.isSubscribed {

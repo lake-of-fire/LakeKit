@@ -1,8 +1,18 @@
 import SwiftUI
 import UniformTypeIdentifiers
 
-private enum FileDownloadExporterError: Error {
+enum FileDownloadExporterError: LocalizedError, Equatable {
     case unsupported
+    case invalidHTTPStatus(Int)
+
+    var errorDescription: String? {
+        switch self {
+        case .unsupported:
+            return "Reading downloaded export files is not supported."
+        case .invalidHTTPStatus(let statusCode):
+            return "Server returned HTTP status \(statusCode)."
+        }
+    }
 }
 
 public struct FileDownloadExportRequest: Identifiable, Equatable, Sendable {
@@ -137,7 +147,7 @@ private struct FileDownloadExporterSheet: View {
                     isPresented: $isFileExporterPresented,
                     document: document,
                     contentType: request.contentType,
-                    defaultFilename: request.defaultFilename
+                    defaultFilename: TemporaryDownloadedFileDocument.sanitizedFilename(request.defaultFilename)
                 ) { _ in
                     finishAndDismiss()
                 }
@@ -156,8 +166,13 @@ private struct FileDownloadExporterSheet: View {
         downloadTask = Task(priority: .userInitiated) {
             do {
                 let document = try await TemporaryDownloadedFileDocument.prepare(for: request)
-                try Task.checkCancellation()
+                if Task.isCancelled {
+                    throw CancellationError()
+                }
                 await MainActor.run {
+                    if Task.isCancelled || didComplete {
+                            return
+                    }
                     exporterDocument = document
                     isFileExporterPresented = true
                 }
@@ -165,6 +180,7 @@ private struct FileDownloadExporterSheet: View {
                 // No-op, cancellation handled elsewhere.
             } catch {
                 await MainActor.run {
+                    guard !Task.isCancelled, !didComplete else { return }
                     errorMessage = error.localizedDescription
                 }
             }
@@ -193,7 +209,7 @@ private struct FileDownloadExporterSheet: View {
     }
 }
 
-private struct TemporaryDownloadedFileDocument: FileDocument {
+struct TemporaryDownloadedFileDocument: FileDocument, Sendable {
     static var readableContentTypes: [UTType] { [] }
     static var writableContentTypes: [UTType] { [.data] }
     
@@ -205,7 +221,7 @@ private struct TemporaryDownloadedFileDocument: FileDocument {
         deinit { try? FileManager.default.removeItem(at: url) }
     }
 
-    private let fileURL: URL
+    let fileURL: URL
     private let directory: Directory
     
     private init(fileURL: URL, directory: Directory) {
@@ -220,15 +236,47 @@ private struct TemporaryDownloadedFileDocument: FileDocument {
     func fileWrapper(configuration: WriteConfiguration) throws -> FileWrapper {
         try withExtendedLifetime(directory) { try FileWrapper(url: fileURL, options: .immediate) }
     }
+
+    static func sanitizedFilename(_ rawFilename: String, fallback: String = "download") -> String {
+        let trimmed = rawFilename.trimmingCharacters(in: .whitespacesAndNewlines)
+        let components = trimmed.split(whereSeparator: { $0 == "/" || $0 == "\\" })
+        let leaf = (components.last.map(String.init) ?? "").trimmingCharacters(in: CharacterSet(charactersIn: "."))
+        let nsLeaf = leaf as NSString
+        let rawExtension = nsLeaf.pathExtension
+        let rawStem = rawExtension.isEmpty ? leaf : nsLeaf.deletingPathExtension
+
+        let safeExtension = rawExtension
+            .unicodeScalars
+            .filter { CharacterSet.alphanumerics.contains($0) || $0 == "-" || $0 == "_" }
+            .prefix(20)
+        let extString = String(String.UnicodeScalarView(safeExtension))
+        let safeStem = FileNameSanitizer.sanitizedBaseName(rawStem, fallback: fallback)
+
+        return extString.isEmpty ? safeStem : "\(safeStem).\(extString)"
+    }
     
-    static func prepare(for request: FileDownloadExportRequest) async throws -> TemporaryDownloadedFileDocument {
-        let (temporaryURL, _) = try await URLSession.shared.download(from: request.url)
+    static func prepare(
+        for request: FileDownloadExportRequest,
+        session: URLSession = .shared
+    ) async throws -> TemporaryDownloadedFileDocument {
+        let (temporaryURL, response) = try await session.download(from: request.url)
+        var didMoveTemporaryFile = false
+        defer {
+            if !didMoveTemporaryFile {
+                try? FileManager.default.removeItem(at: temporaryURL)
+            }
+        }
+        if let httpResponse = response as? HTTPURLResponse,
+           !(200..<300).contains(httpResponse.statusCode) {
+            throw FileDownloadExporterError.invalidHTTPStatus(httpResponse.statusCode)
+        }
         let workingDirectory = FileManager.default.temporaryDirectory
             .appendingPathComponent("FileDownloadExporter-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: workingDirectory, withIntermediateDirectories: true)
         let directory = Directory(url: workingDirectory)
-        let destinationURL = workingDirectory.appendingPathComponent("download")
+        let destinationURL = workingDirectory.appendingPathComponent(sanitizedFilename(request.defaultFilename), isDirectory: false)
         try FileManager.default.moveItem(at: temporaryURL, to: destinationURL)
+        didMoveTemporaryFile = true
         return TemporaryDownloadedFileDocument(fileURL: destinationURL, directory: directory)
     }
 }

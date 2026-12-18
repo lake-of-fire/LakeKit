@@ -1,4 +1,5 @@
 import Foundation
+import StoreKit
 import XCTest
 @testable import LakeKit
 
@@ -1150,6 +1151,115 @@ final class SubscriptionEntitlementTests: XCTestCase {
     }
 
     @MainActor
+    func testRecordVerifiedPurchaseSurvivesTransientEmptySnapshotAndRespectsRevocationAndExpiry() async {
+        await withModel { model in
+            var currentTime = Date(timeIntervalSince1970: 1_000_000)
+            model.now = { currentTime }
+            model.verifiedPurchaseGraceInterval = 30
+            model.restorePurchasesError = "Previous error"
+
+            var snapshot: [SubscriptionEntitlement] = []
+            model.entitlementClient.current = { snapshot }
+
+            // Direct verified purchase unlocks immediately, even before StoreKit's cache catches up.
+            model.recordVerifiedPurchase(
+                productID: Self.annual,
+                expirationDate: currentTime.addingTimeInterval(3600)
+            )
+            XCTAssertTrue(model.isSubscribed)
+            XCTAssertFalse(AdsViewModel.shared.showAds)
+            XCTAssertNil(model.restorePurchasesError)
+
+            // Transient empty currentEntitlements snapshot within the grace window keeps access active.
+            await model.reconcileEntitlements()
+            XCTAssertEqual(model.entitlementState, .active)
+
+            // Once currentEntitlements reports a revocation for the product, grace is cleared.
+            snapshot = [.verified(productID: Self.annual, revoked: true)]
+            await model.reconcileEntitlements()
+            XCTAssertEqual(model.entitlementState, .inactive)
+            XCTAssertFalse(model.isSubscribed)
+
+            // After the grace window expires, an empty snapshot returns to inactive.
+            snapshot = []
+            model.recordVerifiedPurchase(
+                productID: Self.annual,
+                expirationDate: currentTime.addingTimeInterval(3600)
+            )
+            XCTAssertEqual(model.entitlementState, .active)
+            currentTime = currentTime.addingTimeInterval(31)
+            await model.reconcileEntitlements()
+            XCTAssertEqual(model.entitlementState, .inactive)
+
+            // An unknown or already-expired purchase never grants access.
+            model.recordVerifiedPurchase(productID: "com.example.unknown")
+            model.recordVerifiedPurchase(
+                productID: Self.annual,
+                expirationDate: currentTime.addingTimeInterval(-1)
+            )
+            XCTAssertEqual(model.entitlementState, .inactive)
+        }
+    }
+
+    @MainActor
+    func testRestoreRetriesWhenCurrentEntitlementsLagsAfterSync() async {
+        await withModel { model in
+            model.restoreRetryDelaysNanoseconds = [0, 0]
+            var appleReads = 0
+            var externalReads = 0
+            model.isSubscribedFromElsewhereCallback = { _ in
+                externalReads += 1
+                return false
+            }
+            model.entitlementClient.current = {
+                appleReads += 1
+                return appleReads >= 3 ? [.verified(productID: Self.annual)] : []
+            }
+
+            let error = await model.restorePurchases()
+
+            XCTAssertNil(error)
+            XCTAssertNil(model.restorePurchasesError)
+            XCTAssertTrue(model.isSubscribed)
+            XCTAssertEqual(appleReads, 3)
+            XCTAssertEqual(externalReads, 1, "Post-sync Apple retries must not re-query the external backend")
+            XCTAssertFalse(model.isRestoringPurchases)
+        }
+    }
+
+    @MainActor
+    func testRestoreDoesNotHangWhenExternalEntitlementTimesOut() async {
+        await withModel { model in
+            model.externalEntitlementTimeoutNanoseconds = 20_000_000
+            let releaseHungExternal = EntitlementTestGate<Bool>()
+            model.isSubscribedFromElsewhereCallback = { _ in
+                await releaseHungExternal.wait()
+            }
+
+            let error = await model.restorePurchases()
+
+            XCTAssertEqual(model.externalEntitlementState, .unavailable)
+            XCTAssertEqual(model.entitlementState, .unavailable)
+            XCTAssertNotNil(error)
+            XCTAssertFalse(model.isRestoringPurchases)
+            releaseHungExternal.open(false)
+        }
+    }
+
+    @MainActor
+    func testRestoreSurfacesFriendlyMessageOnUserCancelledSync() async {
+        await withModel { model in
+            model.entitlementClient.sync = { throw StoreKitError.userCancelled }
+
+            let error = await model.restorePurchases()
+
+            XCTAssertEqual(error, "Restore was cancelled. Please try again to restore your purchases.")
+            XCTAssertEqual(model.restorePurchasesError, error)
+            XCTAssertFalse(model.isRestoringPurchases)
+        }
+    }
+
+    @MainActor
     private func withModel(defaults: UserDefaults? = nil, _ body: @MainActor (StoreViewModel) async -> Void) async {
         let suiteName = "LakeKit.SubscriptionEntitlementTests." + UUID().uuidString
         let isolatedDefaults = defaults ?? UserDefaults(suiteName: suiteName)!
@@ -1173,6 +1283,8 @@ final class SubscriptionEntitlementTests: XCTestCase {
         model.entitlementClient = .init(current: { [] }, sync: {}, updates: { _ in
             AsyncStream { $0.finish() }
         })
+        model.restoreRetryDelaysNanoseconds = []
+        model.externalEntitlementTimeoutNanoseconds = nil
         await body(model)
         // Fence any independent callback before restoring the process-wide ad fixture.
         model.invalidateExternalSubscription()

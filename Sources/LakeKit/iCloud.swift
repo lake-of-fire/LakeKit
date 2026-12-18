@@ -70,6 +70,8 @@ public struct ICloudStatusReaderModifier: ViewModifier {
     @State private var zonesError: Error?
     
     @State private var isICloudSyncActive = false
+    @State private var statusUpdateTask: Task<Void, Never>?
+    @State private var statusUpdateGeneration: UInt64 = 0
     
     public func body(content: Content) -> some View {
         content
@@ -88,6 +90,11 @@ public struct ICloudStatusReaderModifier: ViewModifier {
             .onAppear {
                 updateStatus()
             }
+            .onDisappear {
+                statusUpdateGeneration &+= 1
+                statusUpdateTask?.cancel()
+                statusUpdateTask = nil
+            }
             .environment(\.iCloudSyncStateSummary, iCloudSyncStateSummary)
             .environment(\.iCloudSyncError, iCloudSyncError)
             .environment(\.isICloudSyncActive, isICloudSyncActive)
@@ -98,27 +105,37 @@ public struct ICloudStatusReaderModifier: ViewModifier {
     }
     
     private func updateStatus() {
-        Task { @MainActor in
-            await updateZonesAccessibility()
-            Task { @MainActor in
-                iCloudSyncStateSummary = syncMonitor.syncStateSummary
-                iCloudSyncError = syncMonitor.setupError ?? syncMonitor.importError ?? syncMonitor.exportError ?? zonesError
-                
-                // See: https://github.com/ggruen/CloudKitSyncMonitor/issues/8
-                if syncMonitor.syncStateSummary == .error, syncMonitor.iCloudAccountStatus == .available, case let .failed(_, _, error) = syncMonitor.setupState, error != nil, let zonesError = zonesError {
-                    iCloudSyncError = zonesError
+        statusUpdateTask?.cancel()
+        statusUpdateGeneration &+= 1
+        let generation = statusUpdateGeneration
+        statusUpdateTask = Task { @MainActor in
+            defer {
+                if statusUpdateGeneration == generation {
+                    statusUpdateTask = nil
                 }
-                
-                isICloudSyncActive = iCloudSyncStateSummary == .succeeded && iCloudSyncError == nil && (isAccessingZones ?? false)
             }
+            let accumulator = await fetchZonesAccessibility()
+            guard !Task.isCancelled, statusUpdateGeneration == generation else { return }
+            isAccessingZones = accumulator.isAccessingZones
+            zonesError = accumulator.firstError
+            iCloudSyncStateSummary = syncMonitor.syncStateSummary
+            iCloudSyncError = syncMonitor.setupError ?? syncMonitor.importError ?? syncMonitor.exportError ?? zonesError
+
+            // See: https://github.com/ggruen/CloudKitSyncMonitor/issues/8
+            if syncMonitor.syncStateSummary == .error, syncMonitor.iCloudAccountStatus == .available, case let .failed(_, _, error) = syncMonitor.setupState, error != nil, let zonesError = zonesError {
+                iCloudSyncError = zonesError
+            }
+
+            isICloudSyncActive = iCloudSyncStateSummary == .succeeded && iCloudSyncError == nil && (isAccessingZones ?? false)
         }
     }
     
-    private func updateZonesAccessibility() async {
+    private func fetchZonesAccessibility() async -> ICloudZoneAccessibilityAccumulator {
         let databases = cloudKitSynchronizers.compactMap { $0.database as? DefaultCloudKitDatabaseAdapter }
 
         var accumulator = ICloudZoneAccessibilityAccumulator()
         for db in databases {
+            guard !Task.isCancelled else { break }
             do {
                 _ = try await db.database.allRecordZones()
                 accumulator.recordSuccess()
@@ -126,8 +143,7 @@ public struct ICloudStatusReaderModifier: ViewModifier {
                 accumulator.recordFailure(error)
             }
         }
-        isAccessingZones = accumulator.isAccessingZones
-        zonesError = accumulator.firstError
+        return accumulator
     }
 }
 

@@ -37,6 +37,7 @@ enum SubscriptionEntitlement: Sendable {
 
 struct SubscriptionEntitlementUpdate: Sendable {
     var finish: (@Sendable () async -> Void)?
+    var revokedProductID: String?
 }
 
 /// Injectable StoreKit boundary used by the same reconciliation code in tests and the app.
@@ -80,7 +81,10 @@ struct SubscriptionEntitlementClient {
 #if DEBUG
                                 SubscriptionEntitlementDiagnostics.transaction("transaction-event", transaction)
 #endif
-                                continuation.yield(.init(finish: { await transaction.finish() }))
+                                continuation.yield(.init(
+                                    finish: { await transaction.finish() },
+                                    revokedProductID: transaction.revocationDate != nil ? transaction.productID : nil
+                                ))
                             case .unverified(let transaction, _):
                                 guard productIDs.contains(transaction.productID) else { continue }
                                 // An individual bad transaction must not terminate observation.
