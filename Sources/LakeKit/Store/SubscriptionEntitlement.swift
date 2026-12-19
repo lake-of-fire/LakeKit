@@ -33,6 +33,17 @@ enum SubscriptionEntitlement: Sendable {
         // into an indefinite grant, or claim that we can detect every StoreKit outage.
         return hasVerificationFailure ? .unavailable : .inactive
     }
+
+    static func isTerminalTransaction(
+        revocationDate: Date?,
+        isUpgraded: Bool,
+        expirationDate: Date?,
+        now: Date = Date()
+    ) -> Bool {
+        revocationDate != nil
+            || isUpgraded
+            || (expirationDate.map { $0 <= now } ?? false)
+    }
 }
 
 struct SubscriptionEntitlementUpdate: Sendable {
@@ -46,6 +57,28 @@ struct SubscriptionEntitlementClient {
     var current: () async throws -> [SubscriptionEntitlement]
     var sync: () async throws -> Void
     var updates: (Set<String>) -> AsyncStream<SubscriptionEntitlementUpdate>
+    var finishUnfinished: ((Set<String>) async -> Void)? = nil
+    var finishTerminalUnfinished: ((Set<String>) async -> Void)? = nil
+
+    private static func finishUnfinishedTransactions(
+        matching productIDs: Set<String>,
+        terminalOnly: Bool
+    ) async {
+        for await result in StoreKit.Transaction.unfinished {
+            guard !Task.isCancelled else { break }
+            guard case .verified(let transaction) = result,
+                  productIDs.contains(transaction.productID) else { continue }
+            if terminalOnly,
+               !SubscriptionEntitlement.isTerminalTransaction(
+                   revocationDate: transaction.revocationDate,
+                   isUpgraded: transaction.isUpgraded,
+                   expirationDate: transaction.expirationDate
+               ) {
+                continue
+            }
+            await transaction.finish()
+        }
+    }
 
     static var live: Self {
         Self(
@@ -81,9 +114,14 @@ struct SubscriptionEntitlementClient {
 #if DEBUG
                                 SubscriptionEntitlementDiagnostics.transaction("transaction-event", transaction)
 #endif
+                                let isTerminal = SubscriptionEntitlement.isTerminalTransaction(
+                                    revocationDate: transaction.revocationDate,
+                                    isUpgraded: transaction.isUpgraded,
+                                    expirationDate: transaction.expirationDate
+                                )
                                 continuation.yield(.init(
                                     finish: { await transaction.finish() },
-                                    revokedProductID: transaction.revocationDate != nil ? transaction.productID : nil
+                                    revokedProductID: isTerminal ? transaction.productID : nil
                                 ))
                             case .unverified(let transaction, _):
                                 guard productIDs.contains(transaction.productID) else { continue }
@@ -101,8 +139,17 @@ struct SubscriptionEntitlementClient {
                                 SubscriptionEntitlementDiagnostics.transaction("status-event state=\(status.state)", transaction)
                             }
 #endif
+                            var revokedProductID: String?
+                            if case .verified(let transaction) = status.transaction,
+                               productIDs.contains(transaction.productID),
+                               status.state == .revoked
+                                || status.state == .expired
+                                || status.state == .inBillingRetryPeriod
+                                || transaction.revocationDate != nil {
+                                revokedProductID = transaction.productID
+                            }
                             // Grace/retry/expiration can change without adding a purchased SKU.
-                            continuation.yield(.init())
+                            continuation.yield(.init(revokedProductID: revokedProductID))
                         }
                     }
                     continuation.onTermination = { _ in
@@ -110,6 +157,12 @@ struct SubscriptionEntitlementClient {
                         statuses.cancel()
                     }
                 }
+            },
+            finishUnfinished: { productIDs in
+                await finishUnfinishedTransactions(matching: productIDs, terminalOnly: false)
+            },
+            finishTerminalUnfinished: { productIDs in
+                await finishUnfinishedTransactions(matching: productIDs, terminalOnly: true)
             }
         )
     }

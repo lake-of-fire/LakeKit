@@ -420,6 +420,7 @@ fileprivate struct StoreFooterView: View {
         RestorePurchasesButton()
             .buttonStyle(.clearBordered)
             .foregroundStyle(.secondary)
+            .multilineTextAlignment(.center)
 
         HStack(spacing: 20) {
             Link("Terms of Service", destination: storeViewModel.termsOfService)
@@ -488,6 +489,7 @@ public struct StoreView: View {
     @State private var isPresentingTokenLimitError = false
     @State private var isStudentDiscountExpanded = false
     @State private var purchaseOptionsMaxHeight: CGFloat = 0
+    @State private var isRetryingProducts = false
     
     public var productGridColumns: [GridItem] {
 #if os(iOS)
@@ -588,6 +590,84 @@ public struct StoreView: View {
         }
     }
 
+    @ViewBuilder private var purchaseErrorBanner: some View {
+        if !storeViewModel.isSubscribed, let message = storeViewModel.purchaseError {
+            HStack(alignment: .center, spacing: 10) {
+                Image(systemName: "exclamationmark.circle.fill")
+                    .foregroundColor(.red)
+                    .accessibilityHidden(true)
+                Text(message)
+                    .font(.footnote)
+                    .foregroundColor(.primary)
+                    .multilineTextAlignment(.leading)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 4)
+                Button {
+                    storeViewModel.purchaseError = nil
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.caption.weight(.semibold))
+                }
+                .buttonStyle(.borderless)
+                .foregroundColor(.secondary)
+                .accessibilityLabel("Dismiss error")
+            }
+            .padding(10)
+            .background(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(Color.red.opacity(0.12))
+            )
+            .padding(.horizontal, 4)
+            .padding(.bottom, 6)
+        }
+    }
+
+    private func hasLoadedProducts(for storeProductVersions: [StoreProductVersions]) -> Bool {
+        storeProductVersions.contains { versions in
+            versions.product(version: .product, storeHelper: storeHelper) != nil
+                || versions.product(version: .referralProduct, storeHelper: storeHelper) != nil
+        }
+    }
+
+    private func retryLoadingProducts(rebuildCaches: Bool) {
+        guard let productIds = storeHelper.productIds, !productIds.isEmpty else {
+            isRetryingProducts = false
+            return
+        }
+        isRetryingProducts = true
+        storeHelper.refreshProductsFromAppStore(rebuildCaches: rebuildCaches)
+    }
+
+    @ViewBuilder private func purchaseOptionsOrFallback(
+        storeProductVersions: [StoreProductVersions],
+        maxWidth: CGFloat
+    ) -> some View {
+        if hasLoadedProducts(for: storeProductVersions) {
+            purchaseOptionsGrid(
+                storeProductVersions: storeProductVersions,
+                maxWidth: maxWidth
+            )
+            .frame(maxWidth: maxWidth)
+        } else if isRetryingProducts || storeHelper.isRefreshingProducts {
+            ProgressView("Loading subscription options…")
+                .padding(.vertical, 16)
+        } else {
+            VStack(spacing: 8) {
+                Text("Unable to load subscription options from the App Store.")
+                    .font(.footnote)
+                    .foregroundColor(.secondary)
+                    .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
+                Button("Retry") {
+                    retryLoadingProducts(rebuildCaches: true)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
+            .padding(.vertical, 12)
+        }
+    }
+
     @ViewBuilder private func primaryPurchasingView(geometry: GeometryProxy, scrollValue: ScrollViewProxy) -> some View {
         VStack {
             VStack {
@@ -600,12 +680,12 @@ public struct StoreView: View {
                     .padding(.bottom, 4)
 
                 entitlementUnavailableBanner
+                purchaseErrorBanner
                 
-                purchaseOptionsGrid(
+                purchaseOptionsOrFallback(
                     storeProductVersions: storeViewModel.products,
                     maxWidth: storeOptionsMaxWidth(geometrySize: geometry.size)
                 )
-                .frame(maxWidth: storeOptionsMaxWidth(geometrySize: geometry.size))
                 .padding(.bottom, 10)
                 
                 if let productGroupSubtitle = storeViewModel.productGroupSubtitle, !productGroupSubtitle.isEmpty {
@@ -772,12 +852,10 @@ public struct StoreView: View {
                                                 .lineLimit(9001)
                                                 .fixedSize(horizontal: false, vertical: true)
                                             
-                                            purchaseOptionsGrid(
+                                            purchaseOptionsOrFallback(
                                                 storeProductVersions: storeViewModel.studentProducts,
                                                 maxWidth: storeOptionsMaxWidth(geometrySize: geometry.size)
                                             )
-                                            //                                    .fixedSize(horizontal: true, vertical: false)
-                                            .frame(maxWidth: storeOptionsMaxWidth(geometrySize: geometry.size))
                                             
 #if DEBUG
                                             AddReferralCodeButton()
@@ -833,9 +911,22 @@ public struct StoreView: View {
             if !storeViewModel.isRestoringPurchases {
                 storeViewModel.restorePurchasesError = nil
             }
+            if storeViewModel.purchaseState != .inProgress {
+                storeViewModel.purchaseError = nil
+            }
+        }
+        .onReceive(storeHelper.$products.dropFirst()) { _ in
+            isRetryingProducts = false
         }
         .task { @MainActor in
-            guard !storeViewModel.isSubscribed, !storeViewModel.isRestoringPurchases else { return }
+            if !storeHelper.hasProducts && !storeHelper.isRefreshingProducts {
+                retryLoadingProducts(rebuildCaches: false)
+            }
+            guard !storeViewModel.isSubscribed,
+                  !storeViewModel.isRestoringPurchases,
+                  storeViewModel.purchaseState != .inProgress,
+                  !storeViewModel.appleRefreshPending,
+                  !storeViewModel.externalRefreshPending else { return }
             await storeViewModel.reconcileEntitlements()
         }
         .task(id: storeViewModel.isSubscribed) { @MainActor in

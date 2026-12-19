@@ -3,6 +3,7 @@ import SwiftUI
 public struct RestorePurchasesButton: View {
     @EnvironmentObject private var storeViewModel: StoreViewModel
     @State private var restoreError: String?
+    @State private var alertPresentationTask: Task<Void, Never>?
     
     public init() { }
 
@@ -22,17 +23,23 @@ public struct RestorePurchasesButton: View {
     public var body: some View {
         Group {
             Button {
-                Task { @MainActor in
-                    // Ignore taps queued before another restore button became disabled.
-                    guard !storeViewModel.isRestoringPurchases else { return }
-                    restoreError = nil
+                // Ignore taps queued before another restore button became disabled.
+                guard !storeViewModel.isRestoringPurchases else { return }
+                alertPresentationTask?.cancel()
+                restoreError = nil
+                alertPresentationTask = Task { @MainActor in
                     let error = await storeViewModel.restorePurchases()
-                    guard let error else { return }
+                    guard let error, !Task.isCancelled else { return }
                     // Allow AppStore.sync()'s system authentication prompt to finish
                     // dismissing so UIKit does not silently drop the alert; the inline
                     // message updates immediately via storeViewModel.restorePurchasesError.
-                    try? await Task.sleep(nanoseconds: 350_000_000)
-                    guard !storeViewModel.isSubscribed,
+                    do {
+                        try await Task.sleep(nanoseconds: 350_000_000)
+                    } catch {
+                        return
+                    }
+                    guard !Task.isCancelled,
+                          !storeViewModel.isSubscribed,
                           !storeViewModel.isRestoringPurchases,
                           storeViewModel.restorePurchasesError == error else { return }
                     restoreError = error
@@ -67,12 +74,15 @@ public struct RestorePurchasesButton: View {
             } message: { error in
                 Text(error)
             }
+            .onDisappear {
+                alertPresentationTask?.cancel()
+                alertPresentationTask = nil
+            }
 
             if let inlineError {
                 Text(inlineError)
                     .font(.footnote)
                     .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center)
                     .fixedSize(horizontal: false, vertical: true)
             }
         }

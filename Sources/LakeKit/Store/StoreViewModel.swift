@@ -3,6 +3,11 @@ import OrderedCollections
 import StoreKit
 import StoreHelper
 import Combine
+#if os(iOS)
+import UIKit
+#elseif os(macOS)
+import AppKit
+#endif
 
 #if DEBUG
 private let lakeKitPretendSubscriptionEnabled = ProcessInfo.processInfo.arguments.contains("pretend-subscribed")
@@ -24,6 +29,7 @@ public class StoreViewModel: NSObject, ObservableObject {
     public var isInitialized: Bool { entitlementState != .checking }
     @Published public private(set) var entitlementState: SubscriptionEntitlementState = .checking
     @Published public var restorePurchasesError: String?
+    @Published public var purchaseError: String?
     
     @Published public private(set) var isRestoringPurchases = false
     
@@ -91,6 +97,10 @@ public class StoreViewModel: NSObject, ObservableObject {
     var entitlementClient = SubscriptionEntitlementClient.live
     /// Bounded retries when StoreKit's local currentEntitlements cache lags briefly after AppStore.sync().
     var restoreRetryDelaysNanoseconds: [UInt64] = [300_000_000, 700_000_000]
+    /// One-shot cold-launch retry when a prior persisted snapshot hints the device was subscribed,
+    /// guarding against transient iOS storekitd empty sequences without ever authorizing from UserDefaults.
+    var coldLaunchRetryDelaysNanoseconds: [UInt64] = [300_000_000]
+    private var hadPriorPersistedSubscriptionHint: Bool
     /// Bounds how long a slow or hung external account check can keep entitlement reconciliation or Restore waiting.
     var externalEntitlementTimeoutNanoseconds: UInt64? = 15_000_000_000
     var verifiedPurchaseGraceInterval: TimeInterval = 30
@@ -99,6 +109,7 @@ public class StoreViewModel: NSObject, ObservableObject {
         let productID: String
         let expirationDate: Date?
         let graceDeadline: Date
+        let supersededGeneration: UInt64?
     }
     private var recentVerifiedPurchase: RecentVerifiedPurchase?
 
@@ -163,6 +174,7 @@ public class StoreViewModel: NSObject, ObservableObject {
         self.reserveReferralCodeForPurchase = reserveReferralCodeForPurchase
         self.additionalSubscriptionProductIDs = additionalSubscriptionProductIDs
         self.subscriptionDefaults = subscriptionDefaults
+        self.hadPriorPersistedSubscriptionHint = subscriptionDefaults.bool(forKey: "LakeKit.isSubscribed")
     }
     
     /// Returns the app account token UUID, reading from UserDefaults or generating and storing a new one if not present.
@@ -197,29 +209,123 @@ public class StoreViewModel: NSObject, ObservableObject {
         guard storeProduct.filterPurchase(storeProduct) else { return }
         performPurchase(productID: storeKitProduct.id) {
             let appAccountToken = Self.getOrCreateAppAccountToken()
+            if storeKitProduct.type == .autoRenewable {
+                await self.purchaseSubscription(storeKitProduct, appAccountToken: appAccountToken)
+                return
+            }
             do {
                 let purchaseResult = try await priceViewModel.storeHelper.purchase(storeKitProduct, options: [
                     .appAccountToken(appAccountToken),
                 ])
-                #if os(macOS)
-                self.purchaseState = purchaseResult.purchaseState
-                #else
-                withAnimation { self.purchaseState = purchaseResult.purchaseState }
-                #endif
+                self.setPurchaseState(purchaseResult.purchaseState)
                 if purchaseResult.purchaseState == .purchased,
                    let transaction = purchaseResult.transaction {
+                    self.purchaseError = nil
                     self.recordVerifiedPurchase(
                         productID: transaction.productID,
                         revoked: transaction.revocationDate != nil,
                         upgraded: transaction.isUpgraded,
                         expirationDate: transaction.expirationDate
                     )
+                } else {
+                    self.recordPurchaseOutcomeError(for: purchaseResult.purchaseState)
                 }
             } catch StoreException.transactionVerificationFailed {
-                self.purchaseState = .failedVerification
+                self.setPurchaseState(.failedVerification)
+                self.recordPurchaseOutcomeError(for: .failedVerification)
             } catch {
-                self.purchaseState = .failed
+                self.recordPurchaseThrownError(error)
             }
+        }
+    }
+
+    private func setPurchaseState(_ state: PurchaseState) {
+        #if os(macOS)
+        purchaseState = state
+        #else
+        withAnimation { purchaseState = state }
+        #endif
+    }
+
+    func recordPurchaseOutcomeError(for state: PurchaseState) {
+        switch state {
+        case .userCannotMakePayments:
+            purchaseError = "In-app purchases are disabled on this device. Check Screen Time or App Store restrictions and try again."
+        case .failedVerification:
+            purchaseError = "Your purchase could not be verified with the App Store. Try restoring purchases or try again later."
+        case .failed:
+            purchaseError = "Your purchase could not be completed. Please try again."
+        case .purchased, .pending, .cancelled, .notStarted, .inProgress, .unknown, .notPurchased:
+            purchaseError = nil
+        }
+    }
+
+    func recordPurchaseThrownError(_ error: Error) {
+        if Self.isUserCancelledStoreError(error) {
+            setPurchaseState(.cancelled)
+            purchaseError = nil
+            return
+        }
+        setPurchaseState(.failed)
+        let message = error.localizedDescription.trimmingCharacters(in: .whitespacesAndNewlines)
+        purchaseError = message.isEmpty ? "Your purchase could not be completed. Please try again." : message
+    }
+
+    /// Purchases an auto-renewable subscription directly through StoreKit 2 with explicit scene/window
+    /// confirmation context (avoiding iOS 18 scene-lookup failures) and grants access before finishing.
+    private func purchaseSubscription(_ product: Product, appAccountToken: UUID) async {
+        guard AppStore.canMakePayments else {
+            setPurchaseState(.userCannotMakePayments)
+            recordPurchaseOutcomeError(for: .userCannotMakePayments)
+            return
+        }
+        let options: Set<Product.PurchaseOption> = [.appAccountToken(appAccountToken)]
+        do {
+            let result: Product.PurchaseResult
+            #if os(iOS)
+            if #available(iOS 17.0, *),
+               let scene = UIApplication.shared.connectedScenes.first(where: { $0.activationState == .foregroundActive }) as? UIWindowScene
+                ?? UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first {
+                result = try await product.purchase(confirmIn: scene, options: options)
+            } else {
+                result = try await product.purchase(options: options)
+            }
+            #elseif os(macOS)
+            if #available(macOS 15.2, *),
+               let window = NSApplication.shared.keyWindow ?? NSApplication.shared.mainWindow {
+                result = try await product.purchase(confirmIn: window, options: options)
+            } else {
+                result = try await product.purchase(options: options)
+            }
+            #else
+            result = try await product.purchase(options: options)
+            #endif
+
+            switch result {
+            case .success(.verified(let transaction)):
+                purchaseError = nil
+                setPurchaseState(.purchased)
+                recordVerifiedPurchase(
+                    productID: transaction.productID,
+                    revoked: transaction.revocationDate != nil,
+                    upgraded: transaction.isUpgraded,
+                    expirationDate: transaction.expirationDate
+                )
+                await transaction.finish()
+            case .success(.unverified(_, _)):
+                setPurchaseState(.failedVerification)
+                recordPurchaseOutcomeError(for: .failedVerification)
+            case .pending:
+                purchaseError = nil
+                setPurchaseState(.pending)
+            case .userCancelled:
+                purchaseError = nil
+                setPurchaseState(.cancelled)
+            @unknown default:
+                setPurchaseState(.unknown)
+            }
+        } catch {
+            recordPurchaseThrownError(error)
         }
     }
 
@@ -241,7 +347,8 @@ public class StoreViewModel: NSObject, ObservableObject {
         recentVerifiedPurchase = RecentVerifiedPurchase(
             productID: productID,
             expirationDate: expirationDate,
-            graceDeadline: currentDate.addingTimeInterval(verifiedPurchaseGraceInterval)
+            graceDeadline: currentDate.addingTimeInterval(verifiedPurchaseGraceInterval),
+            supersededGeneration: appleRefreshPending ? subscriptionRefreshGeneration : nil
         )
         appleEntitlementState = .active
         publishCombinedEntitlementState()
@@ -282,6 +389,7 @@ public class StoreViewModel: NSObject, ObservableObject {
             }
         }
         pendingPurchaseProductID = nil
+        purchaseError = nil
         purchaseState = .inProgress
         purchaseTask = Task { @MainActor [weak self] in
             guard let self else { return }
@@ -351,8 +459,12 @@ public class StoreViewModel: NSObject, ObservableObject {
                 invalidateExternalSubscription()
                 if snapshot.identity == .transitioning {
                     if appleEntitlementState == .checking && !appleRefreshPending {
-                        Task { @MainActor [weak self] in
-                            await self?.reconcileEntitlements(waitForExternal: false, includeExternal: false)
+                        Task { @MainActor [weak self, weak session] in
+                            guard let self, let session,
+                                  snapshot == session.accountSessionSnapshot,
+                                  appleEntitlementState == .checking,
+                                  !appleRefreshPending else { return }
+                            await reconcileEntitlements(waitForExternal: false, includeExternal: false)
                         }
                     }
                     return
@@ -474,7 +586,7 @@ public class StoreViewModel: NSObject, ObservableObject {
     }
 
     private func readAppleEntitlements(generation: UInt64) async {
-        let entitlements: [SubscriptionEntitlement]?
+        var entitlements: [SubscriptionEntitlement]?
         var state: SubscriptionEntitlementState
         do {
             let fetched = try await entitlementClient.current()
@@ -484,25 +596,54 @@ public class StoreViewModel: NSObject, ObservableObject {
             entitlements = nil
             state = .unavailable
         }
+        if generation == subscriptionRefreshGeneration,
+           !Task.isCancelled,
+           appleEntitlementState == .checking,
+           state == .inactive,
+           hadPriorPersistedSubscriptionHint,
+           !coldLaunchRetryDelaysNanoseconds.isEmpty {
+            for delay in coldLaunchRetryDelaysNanoseconds {
+                guard generation == subscriptionRefreshGeneration, !Task.isCancelled else { return }
+                if delay > 0 {
+                    do {
+                        try await Task.sleep(nanoseconds: delay)
+                    } catch {
+                        break
+                    }
+                }
+                guard generation == subscriptionRefreshGeneration, !Task.isCancelled else { return }
+                do {
+                    let fetched = try await entitlementClient.current()
+                    entitlements = fetched
+                    state = SubscriptionEntitlement.state(for: fetched, recognizing: subscriptionProductIDs)
+                } catch {
+                    entitlements = nil
+                    state = .unavailable
+                }
+                if state != .inactive { break }
+            }
+        }
 #if DEBUG
         SubscriptionEntitlementDiagnostics.record("snapshot generation=\(generation) state=\(state) "
             + "applied=\(generation == subscriptionRefreshGeneration && !Task.isCancelled)")
 #endif
         guard generation == subscriptionRefreshGeneration, !Task.isCancelled else { return }
+        hadPriorPersistedSubscriptionHint = false
         if let recent = recentVerifiedPurchase {
-            let currentDate = now()
-            let matchingVerifiedSeen = entitlements?.contains { entitlement in
-                guard case .verified(let productID, _, _) = entitlement else { return false }
-                return productID == recent.productID
-            } ?? false
-            if matchingVerifiedSeen || state == .active {
-                recentVerifiedPurchase = nil
-            } else if state == .inactive,
-                      currentDate < recent.graceDeadline,
-                      recent.expirationDate.map({ $0 > currentDate }) ?? true {
+            if recent.supersededGeneration == generation {
                 state = .active
             } else {
-                recentVerifiedPurchase = nil
+                let currentDate = now()
+                let matchingSeen = entitlements?.contains { $0.productID == recent.productID } ?? false
+                if matchingSeen || state == .active {
+                    recentVerifiedPurchase = nil
+                } else if entitlements != nil,
+                          currentDate < recent.graceDeadline,
+                          recent.expirationDate.map({ $0 > currentDate }) ?? true {
+                    state = .active
+                } else {
+                    recentVerifiedPurchase = nil
+                }
             }
         }
         appleEntitlementState = state
@@ -514,12 +655,15 @@ public class StoreViewModel: NSObject, ObservableObject {
     @MainActor
     private final class ExternalEntitlementTimeoutBox {
         private var continuation: CheckedContinuation<Bool, Error>?
+        var timerTask: Task<Void, Never>?
 
-        init(_ continuation: CheckedContinuation<Bool, Error>) {
+        func setContinuation(_ continuation: CheckedContinuation<Bool, Error>) {
             self.continuation = continuation
         }
 
         func finish(_ result: Result<Bool, Error>) {
+            timerTask?.cancel()
+            timerTask = nil
             guard let continuation else { return }
             self.continuation = nil
             continuation.resume(with: result)
@@ -530,16 +674,21 @@ public class StoreViewModel: NSObject, ObservableObject {
         guard let timeout = externalEntitlementTimeoutNanoseconds else {
             return try await isSubscribedFromElsewhereCallback?(self) ?? false
         }
+        try Task.checkCancellation()
         let workTask = Task { @MainActor [weak self] () throws -> Bool in
             guard let self else { throw CancellationError() }
             return try await self.isSubscribedFromElsewhereCallback?(self) ?? false
         }
-        let boxHolder = ExternalEntitlementTimeoutBoxHolder()
+        let box = ExternalEntitlementTimeoutBox()
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
-                let box = ExternalEntitlementTimeoutBox(continuation)
-                boxHolder.box = box
-                let timerTask = Task { @MainActor in
+                guard !Task.isCancelled else {
+                    workTask.cancel()
+                    continuation.resume(throwing: CancellationError())
+                    return
+                }
+                box.setContinuation(continuation)
+                box.timerTask = Task { @MainActor in
                     do {
                         try await Task.sleep(nanoseconds: timeout)
                     } catch {
@@ -548,31 +697,17 @@ public class StoreViewModel: NSObject, ObservableObject {
                     workTask.cancel()
                     box.finish(.failure(URLError(.timedOut)))
                 }
-                boxHolder.timerTask = timerTask
                 Task { @MainActor in
                     let result = await workTask.result
-                    timerTask.cancel()
                     box.finish(result)
-                }
-                if Task.isCancelled {
-                    workTask.cancel()
-                    timerTask.cancel()
-                    box.finish(.failure(CancellationError()))
                 }
             }
         } onCancel: {
             workTask.cancel()
             Task { @MainActor in
-                boxHolder.timerTask?.cancel()
-                boxHolder.box?.finish(.failure(CancellationError()))
+                box.finish(.failure(CancellationError()))
             }
         }
-    }
-
-    @MainActor
-    private final class ExternalEntitlementTimeoutBoxHolder {
-        var box: ExternalEntitlementTimeoutBox?
-        var timerTask: Task<Void, Never>?
     }
 
     private func readExternalEntitlement(generation: UInt64) async {
@@ -627,6 +762,7 @@ public class StoreViewModel: NSObject, ObservableObject {
         }
         if state == .active {
             restorePurchasesError = nil
+            purchaseError = nil
         }
 #if DEBUG
         SubscriptionEntitlementDiagnostics.record("publish generation=\(subscriptionRefreshGeneration) state=\(state)")
@@ -662,7 +798,7 @@ public class StoreViewModel: NSObject, ObservableObject {
             try await entitlementClient.sync()
             recentVerifiedPurchase = nil
             await reconcileEntitlements()
-            if entitlementState == .inactive && appleEntitlementState == .inactive {
+            if entitlementState != .active && entitlementState != .checking && appleEntitlementState == .inactive {
                 for delay in restoreRetryDelaysNanoseconds {
                     guard !Task.isCancelled else { break }
                     if delay > 0 {
@@ -672,10 +808,14 @@ public class StoreViewModel: NSObject, ObservableObject {
                             break
                         }
                     }
-                    guard entitlementState == .inactive && appleEntitlementState == .inactive else { break }
+                    guard !Task.isCancelled,
+                          entitlementState != .active,
+                          entitlementState != .checking,
+                          appleEntitlementState == .inactive else { break }
                     await reconcileEntitlements(waitForExternal: false, includeExternal: false)
                 }
             }
+            await finishUnfinishedAppleTransactions()
             if entitlementState != .active {
                 clearPendingPurchaseState()
             }
@@ -690,10 +830,32 @@ public class StoreViewModel: NSObject, ObservableObject {
                 return "Your purchases were synchronized, but Premium verification was interrupted by an account change. Please wait for your account to finish updating, then try again."
             }
         } catch {
+            // StoreKit 2 syncs entitlements in the background; if sync() fails or is
+            // cancelled while not yet subscribed, still check local currentEntitlements.
+            if !isSubscribed {
+                await reconcileEntitlements()
+                if entitlementState == .active {
+                    await finishUnfinishedAppleTransactions()
+                    return nil
+                }
+                clearPendingPurchaseState()
+            }
             if Self.isUserCancelledStoreError(error) {
                 return "Restore was cancelled. Please try again to restore your purchases."
             }
             return error.localizedDescription
+        }
+    }
+
+    private func finishUnfinishedAppleTransactions() async {
+        guard !appleRefreshPending else { return }
+        switch appleEntitlementState {
+        case .active:
+            await entitlementClient.finishUnfinished?(subscriptionProductIDs)
+        case .inactive:
+            await entitlementClient.finishTerminalUnfinished?(subscriptionProductIDs)
+        case .checking, .unavailable:
+            break
         }
     }
 
