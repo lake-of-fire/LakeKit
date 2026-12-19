@@ -117,4 +117,43 @@ final class BackgroundWorkerTests: XCTestCase {
         XCTAssertTrue(workerThread?.isFinished == true)
         XCTAssertNil(weakWorker)
     }
+
+    func testStartReleasesOneShotBlockCapturesWhileWorkerRemainsRunning() {
+        final class Token {
+            var executed = false
+        }
+
+        let blockExecuted = expectation(description: "BackgroundWorker block executed")
+        let worker = BackgroundWorker()
+        defer { worker.stop() }
+
+        weak var weakToken: Token?
+        let lock = NSLock()
+        var workerThread: Thread?
+
+        autoreleasepool {
+            let token = Token()
+            weakToken = token
+            worker.start {
+                token.executed = true
+                lock.lock()
+                workerThread = Thread.current
+                lock.unlock()
+                blockExecuted.fulfill()
+            }
+        }
+
+        wait(for: [blockExecuted], timeout: 2)
+
+        let deadline = Date().addingTimeInterval(2)
+        while Date() < deadline && weakToken != nil {
+            Thread.sleep(forTimeInterval: 0.01)
+        }
+
+        XCTAssertNil(weakToken, "One-shot start block should not retain captures after completing")
+        lock.lock()
+        let isStillRunning = workerThread?.isFinished == false
+        lock.unlock()
+        XCTAssertTrue(isStillRunning, "Worker thread should remain running after releasing start block")
+    }
 }

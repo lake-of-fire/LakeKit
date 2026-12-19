@@ -6,6 +6,27 @@ open class BackgroundWorker: NSObject {
         private let lock = NSLock()
         private var runLoop: CFRunLoop?
         private var stopped = false
+        private var initialBlock: (() -> Void)?
+
+        init(initialBlock: @escaping () -> Void) {
+            self.initialBlock = initialBlock
+        }
+
+        func takeInitialBlock() -> (() -> Void)? {
+            lock.lock()
+            defer { lock.unlock() }
+            let block = initialBlock
+            initialBlock = nil
+            return block
+        }
+
+        func clearInitialBlock() {
+            lock.lock()
+            let dropped = initialBlock
+            initialBlock = nil
+            lock.unlock()
+            _ = dropped
+        }
 
         var isStopped: Bool {
             lock.lock()
@@ -32,8 +53,11 @@ open class BackgroundWorker: NSObject {
         func requestStop() {
             lock.lock()
             stopped = true
+            let droppedBlock = initialBlock
+            initialBlock = nil
             let activeRunLoop = runLoop
             lock.unlock()
+            _ = droppedBlock
 
             if let activeRunLoop {
                 CFRunLoopPerformBlock(activeRunLoop, CFRunLoopMode.defaultMode.rawValue) {
@@ -59,9 +83,12 @@ open class BackgroundWorker: NSObject {
         operationQueue.maxConcurrentOperationCount = 1
         
         let threadName = String(describing: type(of: self))
-        let state = RunLoopState()
+        let state = RunLoopState(initialBlock: block)
         
         let newThread = Thread {
+            defer {
+                state.clearInitialBlock()
+            }
             let currentRunLoop = RunLoop.current.getCFRunLoop()
             guard state.attach(runLoop: currentRunLoop) else { return }
             let keepAlivePort = Port()
@@ -74,8 +101,11 @@ open class BackgroundWorker: NSObject {
 
             if !state.isStopped && !Thread.current.isCancelled {
                 autoreleasepool {
-                    block()
+                    let blockToRun = state.takeInitialBlock()
+                    blockToRun?()
                 }
+            } else {
+                state.clearInitialBlock()
             }
 
             while !state.isStopped && !Thread.current.isCancelled {

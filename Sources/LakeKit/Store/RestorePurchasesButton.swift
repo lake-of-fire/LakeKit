@@ -11,6 +11,14 @@ public struct RestorePurchasesButton: View {
         return restoreError ?? storeViewModel.restorePurchasesError
     }
 
+    private func dismissRestoreError(_ dismissedError: String? = nil) {
+        let errorToClear = dismissedError ?? restoreError
+        restoreError = nil
+        if let errorToClear, storeViewModel.restorePurchasesError == errorToClear {
+            storeViewModel.restorePurchasesError = nil
+        }
+    }
+
     public var body: some View {
         Group {
             Button {
@@ -41,13 +49,23 @@ public struct RestorePurchasesButton: View {
                 }
             }
             .disabled(storeViewModel.isRestoringPurchases)
-            .alert("Unable to Restore Purchases", isPresented: Binding(
-                get: { restoreError != nil },
-                set: { if !$0 { restoreError = nil } }
-            )) {
-                Button("OK", role: .cancel) { restoreError = nil }
-            } message: {
-                Text(restoreError ?? "Please try again.")
+            .alert(
+                "Unable to Restore Purchases",
+                isPresented: Binding(
+                    get: { restoreError != nil },
+                    set: { isPresented in
+                        if !isPresented {
+                            dismissRestoreError()
+                        }
+                    }
+                ),
+                presenting: restoreError
+            ) { error in
+                Button("OK", role: .cancel) {
+                    dismissRestoreError(error)
+                }
+            } message: { error in
+                Text(error)
             }
 
             if let inlineError {
