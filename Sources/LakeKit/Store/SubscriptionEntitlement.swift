@@ -11,20 +11,41 @@ public enum SubscriptionEntitlementState: Equatable, Sendable {
 /// Evidence from StoreKit's current-entitlements sequence, not its product catalog.
 /// Membership includes billing grace periods; expirationDate alone cannot decide access.
 enum SubscriptionEntitlement: Sendable {
-    case verified(productID: String, revoked: Bool = false, upgraded: Bool = false)
-    case unverified(productID: String)
+    case verified(
+        productID: String,
+        revoked: Bool = false,
+        upgraded: Bool = false,
+        transactionID: UInt64? = nil
+    )
+    case unverified(productID: String, transactionID: UInt64? = nil)
 
     var productID: String {
         switch self {
-        case .verified(let id, _, _), .unverified(let id): return id
+        case .verified(let id, _, _, _), .unverified(let id, _): return id
         }
+    }
+
+    var transactionID: UInt64? {
+        switch self {
+        case .verified(_, _, _, let id), .unverified(_, let id): return id
+        }
+    }
+
+    var verifiedTransactionID: UInt64? {
+        guard case .verified(_, revoked: false, upgraded: false, let transactionID) = self else { return nil }
+        return transactionID
+    }
+
+    var verifiedProductID: String? {
+        guard case .verified(let productID, revoked: false, upgraded: false, _) = self else { return nil }
+        return productID
     }
 
     static func state(for entitlements: [Self], recognizing productIDs: Set<String>) -> SubscriptionEntitlementState {
         var hasVerificationFailure = false
         for entitlement in entitlements where productIDs.contains(entitlement.productID) {
             switch entitlement {
-            case .verified(_, revoked: false, upgraded: false): return .active
+            case .verified(_, revoked: false, upgraded: false, _): return .active
             case .verified: continue
             case .unverified: hasVerificationFailure = true
             }
@@ -33,10 +54,23 @@ enum SubscriptionEntitlement: Sendable {
         // into an indefinite grant, or claim that we can detect every StoreKit outage.
         return hasVerificationFailure ? .unavailable : .inactive
     }
+
+    static func isTerminalTransaction(
+        transactionID: UInt64,
+        revoked: Bool,
+        upgraded: Bool,
+        status: Product.SubscriptionInfo.RenewalState? = nil,
+        statusTransactionID: UInt64? = nil
+    ) -> Bool {
+        revoked || upgraded
+            || (transactionID == statusTransactionID && (status == .revoked || status == .expired))
+    }
 }
 
 struct SubscriptionEntitlementUpdate: Sendable {
     var finish: (@Sendable () async -> Void)?
+    var transactionID: UInt64?
+    var isTerminal = false
 }
 
 /// Injectable StoreKit boundary used by the same reconciliation code in tests and the app.
@@ -45,6 +79,42 @@ struct SubscriptionEntitlementClient {
     var current: () async throws -> [SubscriptionEntitlement]
     var sync: () async throws -> Void
     var updates: (Set<String>) -> AsyncStream<SubscriptionEntitlementUpdate>
+    // The model rechecks its current snapshot before each acknowledgement.
+    var finishUnfinished: ((Set<String>, @escaping @MainActor (UInt64, Bool) -> Bool) async -> Void)? = nil
+
+    private static func finishUnfinishedTransactions(
+        matching productIDs: Set<String>,
+        shouldFinish: @MainActor (UInt64, Bool) -> Bool
+    ) async {
+        for await result in StoreKit.Transaction.unfinished {
+            guard !Task.isCancelled else { break }
+            guard case .verified(let transaction) = result,
+                  productIDs.contains(transaction.productID) else { continue }
+            let hasDelivered = shouldFinish(transaction.id, false)
+            if !hasDelivered {
+                guard shouldFinish(transaction.id, true),
+                      await hasTerminalEvidence(for: transaction),
+                      shouldFinish(transaction.id, true) else { continue }
+            }
+            await transaction.finish()
+        }
+    }
+
+    private static func hasTerminalEvidence(for transaction: StoreKit.Transaction) async -> Bool {
+        if transaction.revocationDate != nil || transaction.isUpgraded { return true }
+        // Expiration can coexist with billing grace. Ask StoreKit for the status
+        // and use it only if its verified transaction matches this one.
+        guard transaction.expirationDate.map({ $0 <= Date() }) ?? true,
+              let status = await transaction.subscriptionStatus,
+              case .verified(let statusTransaction) = status.transaction else { return false }
+        return SubscriptionEntitlement.isTerminalTransaction(
+            transactionID: transaction.id,
+            revoked: false,
+            upgraded: false,
+            status: status.state,
+            statusTransactionID: statusTransaction.id
+        )
+    }
 
     static var live: Self {
         Self(
@@ -60,10 +130,14 @@ struct SubscriptionEntitlementClient {
                         entitlements.append(.verified(
                             productID: transaction.productID,
                             revoked: transaction.revocationDate != nil,
-                            upgraded: transaction.isUpgraded
+                            upgraded: transaction.isUpgraded,
+                            transactionID: transaction.id
                         ))
                     case .unverified(let transaction, _):
-                        entitlements.append(.unverified(productID: transaction.productID))
+                        entitlements.append(.unverified(
+                            productID: transaction.productID,
+                            transactionID: transaction.id
+                        ))
                     }
                 }
                 return entitlements
@@ -80,7 +154,13 @@ struct SubscriptionEntitlementClient {
 #if DEBUG
                                 SubscriptionEntitlementDiagnostics.transaction("transaction-event", transaction)
 #endif
-                                continuation.yield(.init(finish: { await transaction.finish() }))
+                                let isTerminal = await hasTerminalEvidence(for: transaction)
+                                guard !Task.isCancelled else { break }
+                                continuation.yield(.init(
+                                    finish: { await transaction.finish() },
+                                    transactionID: transaction.id,
+                                    isTerminal: isTerminal
+                                ))
                             case .unverified(let transaction, _):
                                 guard productIDs.contains(transaction.productID) else { continue }
                                 // An individual bad transaction must not terminate observation.
@@ -97,8 +177,24 @@ struct SubscriptionEntitlementClient {
                                 SubscriptionEntitlementDiagnostics.transaction("status-event state=\(status.state)", transaction)
                             }
 #endif
-                            // Grace/retry/expiration can change without adding a purchased SKU.
-                            continuation.yield(.init())
+                            if case .verified(let transaction) = status.transaction,
+                               productIDs.contains(transaction.productID),
+                               SubscriptionEntitlement.isTerminalTransaction(
+                                   transactionID: transaction.id,
+                                   revoked: transaction.revocationDate != nil,
+                                   upgraded: transaction.isUpgraded,
+                                   status: status.state,
+                                   statusTransactionID: transaction.id
+                               ) {
+                                continuation.yield(.init(
+                                    finish: { await transaction.finish() },
+                                    transactionID: transaction.id,
+                                    isTerminal: true
+                                ))
+                            } else {
+                                // Grace, billing retry, and renewal can change without a purchase.
+                                continuation.yield(.init())
+                            }
                         }
                     }
                     continuation.onTermination = { _ in
@@ -106,6 +202,9 @@ struct SubscriptionEntitlementClient {
                         statuses.cancel()
                     }
                 }
+            },
+            finishUnfinished: { productIDs, shouldFinish in
+                await finishUnfinishedTransactions(matching: productIDs, shouldFinish: shouldFinish)
             }
         )
     }

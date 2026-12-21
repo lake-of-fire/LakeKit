@@ -420,7 +420,7 @@ fileprivate struct StoreFooterView: View {
         RestorePurchasesButton()
             .buttonStyle(.clearBordered)
             .foregroundStyle(.secondary)
-            .fixedSize()
+            .multilineTextAlignment(.center)
 
         HStack(spacing: 20) {
             Link("Terms of Service", destination: storeViewModel.termsOfService)
@@ -489,6 +489,7 @@ public struct StoreView: View {
     @State private var isPresentingTokenLimitError = false
     @State private var isStudentDiscountExpanded = false
     @State private var purchaseOptionsMaxHeight: CGFloat = 0
+    @State private var isRetryingProducts = false
     
     public var productGridColumns: [GridItem] {
 #if os(iOS)
@@ -542,6 +543,131 @@ public struct StoreView: View {
         .padding(.horizontal)
     }
     
+    @ViewBuilder private var entitlementUnavailableBanner: some View {
+        if storeViewModel.entitlementState != .active,
+           storeViewModel.appleEntitlementState == .unavailable
+            || storeViewModel.externalEntitlementState == .unavailable
+            || storeViewModel.entitlementState == .unavailable {
+            let message: String = {
+                if storeViewModel.appleEntitlementState == .unavailable,
+                   storeViewModel.externalEntitlementState == .unavailable {
+                    return "Unable to verify your App Store and Manabi account subscriptions right now. Please check your connection and retry."
+                }
+                if storeViewModel.appleEntitlementState == .unavailable {
+                    return "Unable to verify your App Store subscription right now. Please check your connection and retry."
+                }
+                if storeViewModel.externalEntitlementState == .unavailable,
+                   storeViewModel.effectiveAppleEntitlementState == .inactive {
+                    return "Unable to verify your Manabi account subscription right now. You can still subscribe with Apple below, or retry verification."
+                }
+                return "Unable to verify your subscription status right now. Please retry."
+            }()
+            HStack(alignment: .center, spacing: 10) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .foregroundColor(.orange)
+                    .accessibilityHidden(true)
+                Text(message)
+                    .font(.footnote)
+                    .foregroundColor(.primary)
+                    .multilineTextAlignment(.leading)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 4)
+                Button("Retry") {
+                    Task { @MainActor in
+                        await storeViewModel.reconcileEntitlements()
+                    }
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(storeViewModel.entitlementState == .checking)
+            }
+            .padding(10)
+            .background(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(Color.orange.opacity(0.12))
+            )
+            .padding(.horizontal, 4)
+            .padding(.bottom, 6)
+        }
+    }
+
+    @ViewBuilder private var purchaseErrorBanner: some View {
+        if !storeViewModel.isSubscribed, let message = storeViewModel.purchaseError {
+            HStack(alignment: .center, spacing: 10) {
+                Image(systemName: "exclamationmark.circle.fill")
+                    .foregroundColor(.red)
+                    .accessibilityHidden(true)
+                Text(message)
+                    .font(.footnote)
+                    .foregroundColor(.primary)
+                    .multilineTextAlignment(.leading)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 4)
+                Button {
+                    storeViewModel.purchaseError = nil
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.caption.weight(.semibold))
+                }
+                .buttonStyle(.borderless)
+                .foregroundColor(.secondary)
+                .accessibilityLabel("Dismiss error")
+            }
+            .padding(10)
+            .background(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(Color.red.opacity(0.12))
+            )
+            .padding(.horizontal, 4)
+            .padding(.bottom, 6)
+        }
+    }
+
+    private func hasLoadedProducts(for storeProductVersions: [StoreProductVersions]) -> Bool {
+        storeProductVersions.contains { versions in
+            versions.selectedProduct(pendingReferralCode: pendingReferralCode).product(storeHelper: storeHelper) != nil
+        }
+    }
+
+    private func retryLoadingProducts(rebuildCaches: Bool) {
+        guard let productIds = storeHelper.productIds, !productIds.isEmpty else {
+            isRetryingProducts = false
+            return
+        }
+        isRetryingProducts = true
+        storeHelper.refreshProductsFromAppStore(rebuildCaches: rebuildCaches)
+    }
+
+    @ViewBuilder private func purchaseOptionsOrFallback(
+        storeProductVersions: [StoreProductVersions],
+        maxWidth: CGFloat
+    ) -> some View {
+        if hasLoadedProducts(for: storeProductVersions) {
+            purchaseOptionsGrid(
+                storeProductVersions: storeProductVersions,
+                maxWidth: maxWidth
+            )
+            .frame(maxWidth: maxWidth)
+        } else if isRetryingProducts || storeHelper.isRefreshingProducts {
+            ProgressView("Loading subscription options…")
+                .padding(.vertical, 16)
+        } else {
+            VStack(spacing: 8) {
+                Text("Unable to load subscription options from the App Store.")
+                    .font(.footnote)
+                    .foregroundColor(.secondary)
+                    .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
+                Button("Retry") {
+                    retryLoadingProducts(rebuildCaches: true)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
+            .padding(.vertical, 12)
+        }
+    }
+
     @ViewBuilder private func primaryPurchasingView(geometry: GeometryProxy, scrollValue: ScrollViewProxy) -> some View {
         VStack {
             VStack {
@@ -553,19 +679,21 @@ public struct StoreView: View {
                     .fixedSize(horizontal: false, vertical: true)
                     .padding(.bottom, 4)
                 
-                purchaseOptionsGrid(
+                entitlementUnavailableBanner
+                purchaseErrorBanner
+
+                purchaseOptionsOrFallback(
                     storeProductVersions: storeViewModel.products,
                     maxWidth: storeOptionsMaxWidth(geometrySize: geometry.size)
                 )
-                .frame(maxWidth: storeOptionsMaxWidth(geometrySize: geometry.size))
                 .padding(.bottom, 10)
 
-                if storeViewModel.purchaseState == .pending, !storeViewModel.isSubscribed {
+                if storeViewModel.hasPendingPurchase, !storeViewModel.isSubscribed {
                     VStack(spacing: 6) {
-                        if storeViewModel.entitlementState == .checking {
+                        if storeViewModel.effectiveAppleEntitlementState == .checking {
                             ProgressView("Checking purchase status…")
                         } else {
-                            if storeViewModel.entitlementState == .unavailable {
+                            if storeViewModel.effectiveAppleEntitlementState == .unavailable {
                                 Text("Your purchase could not be verified. Please try again.")
                             } else {
                                 Text("If your request was declined or expired, check its status before trying again.")
@@ -573,6 +701,7 @@ public struct StoreView: View {
                             Button("Check Purchase Status") {
                                 Task { @MainActor in await storeViewModel.checkPendingPurchase() }
                             }
+                            .disabled(storeViewModel.purchaseState == .inProgress)
                         }
                     }
                     .font(.callout)
@@ -742,12 +871,10 @@ public struct StoreView: View {
                                                 .lineLimit(9001)
                                                 .fixedSize(horizontal: false, vertical: true)
                                             
-                                            purchaseOptionsGrid(
+                                            purchaseOptionsOrFallback(
                                                 storeProductVersions: storeViewModel.studentProducts,
                                                 maxWidth: storeOptionsMaxWidth(geometrySize: geometry.size)
                                             )
-                                            //                                    .fixedSize(horizontal: true, vertical: false)
-                                            .frame(maxWidth: storeOptionsMaxWidth(geometrySize: geometry.size))
                                             
                                             AddReferralCodeButton()
                                                 .padding(.top, 16)
@@ -795,6 +922,20 @@ public struct StoreView: View {
                     .padding(.bottom)
                 }
             }
+        }
+        .onReceive(storeHelper.$products.dropFirst()) { _ in
+            isRetryingProducts = false
+        }
+        .task { @MainActor in
+            if !storeHelper.hasProducts && !storeHelper.isRefreshingProducts {
+                retryLoadingProducts(rebuildCaches: false)
+            }
+            guard !storeViewModel.isSubscribed,
+                  !storeViewModel.isRestoringPurchases,
+                  storeViewModel.purchaseState != .inProgress,
+                  !storeViewModel.appleRefreshPending,
+                  !storeViewModel.externalRefreshPending else { return }
+            await storeViewModel.reconcileEntitlements()
         }
         .task(id: storeViewModel.isSubscribed) { @MainActor in
             if storeViewModel.isSubscribed {

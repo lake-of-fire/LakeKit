@@ -1,3 +1,4 @@
+import StoreKit
 import Foundation
 import XCTest
 @testable import LakeKit
@@ -71,7 +72,7 @@ final class SubscriptionEntitlementTests: XCTestCase {
             model.isSubscribedFromElsewhereCallback = { _ in true }
             var finishes = 0
             let admitted = model.performPurchase {
-                .verifiedSubscription {
+                .verifiedSubscription(transactionID: 10) {
                     XCTAssertTrue(model.isSubscribed)
                     XCTAssertEqual(model.purchaseState, .purchased)
                     finishes += 1
@@ -85,7 +86,7 @@ final class SubscriptionEntitlementTests: XCTestCase {
             XCTAssertEqual(model.purchaseState, .inProgress)
             XCTAssertFalse(model.performPurchase { .result(.cancelled) })
 
-            releaseApple.open([.verified(productID: Self.monthly)])
+            releaseApple.open([.verified(productID: Self.monthly, transactionID: 10)])
             await model.purchaseTask?.value
             XCTAssertEqual(finishes, 1)
             XCTAssertNil(model.purchaseTask)
@@ -97,7 +98,7 @@ final class SubscriptionEntitlementTests: XCTestCase {
         await withModel { model in
             model.entitlementClient.current = { throw FixtureError.offline }
             XCTAssertTrue(model.performPurchase {
-                .verifiedSubscription { XCTFail("An unavailable snapshot cannot confirm delivery") }
+                .verifiedSubscription(transactionID: 10) { XCTFail("An unavailable snapshot cannot confirm delivery") }
             })
             await model.purchaseTask?.value
             XCTAssertEqual(model.entitlementState, .unavailable)
@@ -610,7 +611,15 @@ final class SubscriptionEntitlementTests: XCTestCase {
             var snapshot: [SubscriptionEntitlement] = []
             var observedProductIDs: Set<String> = []
             var observers = 0
-            model.entitlementClient.current = { snapshot }
+            let firstRead = EntitlementTestGate<Void>()
+            var isFirstRead = true
+            model.entitlementClient.current = {
+                if isFirstRead {
+                    isFirstRead = false
+                    firstRead.open(())
+                }
+                return snapshot
+            }
             model.invalidateExternalSubscription()
             model.entitlementClient.updates = { productIDs in
                 observedProductIDs = productIDs
@@ -622,18 +631,22 @@ final class SubscriptionEntitlementTests: XCTestCase {
             XCTAssertEqual(observers, 1)
             XCTAssertEqual(observedProductIDs, [Self.monthly, Self.annual])
 
+            snapshot = [.unverified(productID: Self.monthly)]
+            continuation.yield(.init())
+            await firstRead.wait()
             let events: [([SubscriptionEntitlement], SubscriptionEntitlementState)] = [
-                ([.unverified(productID: Self.monthly)], .unavailable),
                 ([.verified(productID: Self.monthly, revoked: true)], .inactive),
                 ([.verified(productID: Self.monthly, upgraded: true)], .inactive),
-                ([.verified(productID: Self.annual)], .active),
+                ([.verified(productID: Self.annual, transactionID: 20)], .active),
             ]
             for (entitlements, expectedState) in events {
                 snapshot = entitlements
                 let finished = EntitlementTestGate<SubscriptionEntitlementState>()
-                continuation.yield(.init(finish: {
-                    await finished.open(model.entitlementState)
-                }))
+                continuation.yield(.init(
+                    finish: { await finished.open(model.entitlementState) },
+                    transactionID: expectedState == .active ? 20 : 10,
+                    isTerminal: expectedState == .inactive
+                ))
                 let stateWhenFinished = await finished.wait()
                 XCTAssertEqual(stateWhenFinished, expectedState)
                 XCTAssertEqual(model.entitlementState, expectedState)
@@ -850,16 +863,18 @@ final class SubscriptionEntitlementTests: XCTestCase {
             model.startMonitoringEntitlements()
 
             let events: [([SubscriptionEntitlement], SubscriptionEntitlementState)] = [
-                ([.verified(productID: Self.monthly)], .active),
+                ([.verified(productID: Self.monthly, transactionID: 10)], .active),
                 ([.verified(productID: Self.monthly, revoked: true)], .checking),
-                ([.verified(productID: Self.annual)], .active),
+                ([.verified(productID: Self.annual, transactionID: 20)], .active),
             ]
             for (index, event) in events.enumerated() {
                 snapshot = event.0
                 let finished = EntitlementTestGate<SubscriptionEntitlementState>()
-                continuation.yield(.init(finish: {
-                    await finished.open(model.entitlementState)
-                }))
+                continuation.yield(.init(
+                    finish: { await finished.open(model.entitlementState) },
+                    transactionID: index == 2 ? 20 : 10,
+                    isTerminal: index == 1
+                ))
                 let stateWhenFinished = await finished.wait()
                 await externalStarted[index].wait()
                 if let worker = model.externalSubscriptionTask { externalWorkers.append(worker) }
@@ -1019,6 +1034,352 @@ final class SubscriptionEntitlementTests: XCTestCase {
     }
 
     @MainActor
+    func testMonitorRetriesWithoutFinishingBeforeAppleDeliversTheTransaction() async {
+        await withModel { model in
+            let (stream, continuation) = AsyncStream.makeStream(of: SubscriptionEntitlementUpdate.self)
+            defer { continuation.finish() }
+            let retryStarted = EntitlementTestGate<Void>()
+            let releaseRetry = EntitlementTestGate<[SubscriptionEntitlement]>()
+            let finishState = EntitlementTestGate<SubscriptionEntitlementState>()
+            var reads = 0
+            model.deliveryRetryDelaysNanoseconds = [0]
+            model.entitlementClient.current = {
+                reads += 1
+                if reads == 1 { return [] }
+                retryStarted.open(())
+                return await releaseRetry.wait()
+            }
+            model.entitlementClient.updates = { _ in stream }
+            model.startMonitoringEntitlements()
+            continuation.yield(.init(
+                finish: { await finishState.open(model.entitlementState) },
+                transactionID: 10
+            ))
+
+            await retryStarted.wait()
+            XCTAssertFalse(model.isSubscribed)
+            releaseRetry.open([.verified(productID: Self.monthly, transactionID: 10)])
+            let deliveredState = await finishState.wait()
+            XCTAssertEqual(deliveredState, .active)
+            XCTAssertEqual(reads, 2)
+        }
+    }
+
+    @MainActor
+    func testUnfinishedTransactionIsRecoveredAfterItsOwnAppleEntitlementAppears() async {
+        await withModel { model in
+            let (stream, continuation) = AsyncStream.makeStream(of: SubscriptionEntitlementUpdate.self)
+            defer { continuation.finish() }
+            let terminalFinished = EntitlementTestGate<Void>()
+            var reads = 0
+            var sweptTransactionIDs: Set<UInt64> = []
+            model.deliveryRetryDelaysNanoseconds = [0, 0]
+            model.entitlementClient.current = {
+                reads += 1
+                switch reads {
+                case 1: return []
+                case 2: return [.unverified(productID: Self.monthly)]
+                case 3: return [.verified(productID: Self.monthly, transactionID: 11)]
+                case 4: throw FixtureError.offline
+                default: return [.verified(productID: Self.monthly, transactionID: 10)]
+                }
+            }
+            model.entitlementClient.finishUnfinished = { _, shouldFinish in
+                let transactionIDs: [UInt64] = [10, 11, 12]
+                for id in transactionIDs where shouldFinish(id, false) {
+                    sweptTransactionIDs.insert(id)
+                }
+            }
+            model.entitlementClient.updates = { _ in stream }
+            model.startMonitoringEntitlements()
+            continuation.yield(.init(
+                finish: { XCTFail("Only the delivered transaction can be acknowledged") },
+                transactionID: 10
+            ))
+            continuation.yield(.init(
+                finish: { await terminalFinished.open(()) },
+                transactionID: 9,
+                isTerminal: true
+            ))
+
+            await terminalFinished.wait()
+            XCTAssertEqual(model.entitlementState, .unavailable)
+            XCTAssertEqual(reads, 4)
+            XCTAssertEqual(sweptTransactionIDs, [11])
+
+            await model.reconcileEntitlements()
+            XCTAssertTrue(model.isSubscribed)
+            XCTAssertEqual(sweptTransactionIDs, [10, 11])
+        }
+    }
+
+    @MainActor
+    func testDirectPurchaseRetriesWithoutGrantingAccessFromThePurchaseResult() async {
+        await withModel { model in
+            let retryStarted = EntitlementTestGate<Void>()
+            let releaseRetry = EntitlementTestGate<[SubscriptionEntitlement]>()
+            var reads = 0
+            var finishes = 0
+            model.deliveryRetryDelaysNanoseconds = [0]
+            model.entitlementClient.current = {
+                reads += 1
+                if reads == 1 { return [] }
+                retryStarted.open(())
+                return await releaseRetry.wait()
+            }
+            XCTAssertTrue(model.performPurchase(productID: Self.monthly) {
+                .verifiedSubscription(transactionID: 10) { finishes += 1 }
+            })
+            await retryStarted.wait()
+            XCTAssertEqual(model.purchaseState, .inProgress)
+            XCTAssertFalse(model.isSubscribed)
+            XCTAssertEqual(finishes, 0)
+
+            releaseRetry.open([.verified(productID: Self.monthly, transactionID: 10)])
+            await model.purchaseTask?.value
+            XCTAssertTrue(model.isSubscribed)
+            XCTAssertEqual(reads, 2)
+            XCTAssertEqual(finishes, 1)
+        }
+    }
+
+    @MainActor
+    func testExternalOutageOnlyPermitsApplePurchaseAfterFreshInactiveSnapshot() async {
+        await withModel { model in
+            model.isSubscribedFromElsewhereCallback = { _ in throw FixtureError.offline }
+            await model.reconcileEntitlements()
+            XCTAssertEqual(model.entitlementState, .unavailable)
+            XCTAssertEqual(model.subscriptionPurchasePresentation(for: Self.monthly, purchaseState: .notStarted), .notPurchased)
+
+            model.entitlementClient.current = { [.unverified(productID: Self.monthly)] }
+            await model.reconcileEntitlements()
+            XCTAssertEqual(model.subscriptionPurchasePresentation(for: Self.monthly, purchaseState: .notStarted), .unknown)
+
+            model.entitlementClient.current = { [] }
+            model.isSubscribedFromElsewhereCallback = { _ in true }
+            await model.reconcileEntitlements()
+            XCTAssertEqual(model.subscriptionPurchasePresentation(for: Self.monthly, purchaseState: .notStarted), .purchased)
+        }
+    }
+
+    @MainActor
+    func testPendingPurchaseStaysScopedWhenAnotherProductFailsOrIsApproved() async {
+        await withModel { model in
+            XCTAssertTrue(model.performPurchase(productID: Self.monthly) { .result(.pending) })
+            await model.purchaseTask?.value
+            XCTAssertEqual(model.subscriptionPurchasePresentation(for: Self.monthly, purchaseState: model.purchaseState), .pending)
+            XCTAssertEqual(model.subscriptionPurchasePresentation(for: Self.annual, purchaseState: model.purchaseState), .notPurchased)
+            XCTAssertFalse(model.performPurchase(productID: Self.monthly) { .result(.pending) })
+
+            XCTAssertTrue(model.performPurchase(productID: Self.annual) { throw FixtureError.offline })
+            await model.purchaseTask?.value
+            XCTAssertTrue(model.isPurchasePending(for: Self.monthly))
+            XCTAssertEqual(model.purchaseError, FixtureError.offline.localizedDescription)
+
+            XCTAssertTrue(model.performPurchase(productID: Self.annual) { .result(.pending) })
+            await model.purchaseTask?.value
+            XCTAssertNil(model.purchaseError)
+            model.entitlementClient.current = { [.verified(productID: Self.annual, transactionID: 20)] }
+            await model.reconcileEntitlements()
+            XCTAssertFalse(model.isPurchasePending(for: Self.annual))
+            XCTAssertTrue(model.isPurchasePending(for: Self.monthly))
+
+            model.entitlementClient.current = { [] }
+            await model.reconcileEntitlements()
+            XCTAssertTrue(model.isPurchasePending(for: Self.monthly))
+            await model.checkPendingPurchase()
+            XCTAssertFalse(model.hasPendingPurchase)
+        }
+    }
+
+    @MainActor
+    func testColdLaunchRetryRecoversTransientEmptySnapshotWithoutAuthorizingFromDefaults() async {
+        // Case 1: Persisted hint triggers one-shot cold-launch retry that recovers a lagging StoreKit snapshot.
+        let suite1 = "LakeKit.ColdLaunchRetryRecover." + UUID().uuidString
+        let defaults1 = UserDefaults(suiteName: suite1)!
+        defer { defaults1.removePersistentDomain(forName: suite1) }
+        defaults1.set(true, forKey: "LakeKit.isSubscribed")
+        await withModel(defaults: defaults1) { model in
+            model.coldLaunchRetryDelaysNanoseconds = [0]
+            var reads = 0
+            model.entitlementClient.current = {
+                reads += 1
+                return reads == 1 ? [] : [.verified(productID: Self.annual)]
+            }
+            XCTAssertFalse(model.isSubscribed, "Hint must never pre-authorize a fresh model")
+            await model.reconcileEntitlements()
+            XCTAssertEqual(reads, 2)
+            XCTAssertEqual(model.entitlementState, .active)
+            XCTAssertTrue(model.isSubscribed)
+        }
+
+        // Case 2: If StoreKit remains empty across the retry, access stays inactive (hint never grants access).
+        let suite2 = "LakeKit.ColdLaunchRetryInactive." + UUID().uuidString
+        let defaults2 = UserDefaults(suiteName: suite2)!
+        defer { defaults2.removePersistentDomain(forName: suite2) }
+        defaults2.set(true, forKey: "LakeKit.isSubscribed")
+        await withModel(defaults: defaults2) { model in
+            model.coldLaunchRetryDelaysNanoseconds = [0]
+            var reads = 0
+            model.entitlementClient.current = {
+                reads += 1
+                return []
+            }
+            await model.reconcileEntitlements()
+            XCTAssertEqual(reads, 2)
+            XCTAssertEqual(model.entitlementState, .inactive)
+            XCTAssertFalse(model.isSubscribed)
+        }
+    }
+
+    @MainActor
+    func testOverlappingStartupReconciliationPreservesColdLaunchRetryHint() async {
+        let suite = "LakeKit.ColdLaunchRetryOverlap." + UUID().uuidString
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(true, forKey: "LakeKit.isSubscribed")
+        await withModel(defaults: defaults) { model in
+            model.coldLaunchRetryDelaysNanoseconds = [10_000_000_000]
+            let firstReadStarted = EntitlementTestGate<Void>()
+            let releaseFirstRead = EntitlementTestGate<[SubscriptionEntitlement]>()
+            var reads = 0
+            model.entitlementClient.current = {
+                reads += 1
+                if reads == 1 {
+                    firstReadStarted.open(())
+                    return await releaseFirstRead.wait()
+                }
+                // Generation 2's initial read (read 2) is still empty; its retry (read 3) recovers.
+                return reads >= 3 ? [.verified(productID: Self.annual)] : []
+            }
+
+            let firstRefresh = Task { @MainActor in await model.reconcileEntitlements() }
+            await firstReadStarted.wait()
+            let obsoleteWorker = model.subscriptionRefreshTask
+            releaseFirstRead.open([])
+            await Task.yield()
+            await Task.yield()
+            XCTAssertEqual(model.entitlementState, .checking)
+            XCTAssertTrue(model.appleRefreshPending)
+
+            // Overlapping generation 2 cancels generation 1 during retry sleep and must still retry.
+            model.coldLaunchRetryDelaysNanoseconds = [0]
+            await model.reconcileEntitlements()
+            await obsoleteWorker?.value
+            await firstRefresh.value
+
+            XCTAssertEqual(reads, 3)
+            XCTAssertEqual(model.entitlementState, .active)
+            XCTAssertTrue(model.isSubscribed)
+        }
+    }
+
+    func testTerminalTransactionRequiresRevocationUpgradeOrMatchingExpiredStatus() {
+        let transactionID: UInt64 = 10
+        XCTAssertTrue(SubscriptionEntitlement.isTerminalTransaction(
+            transactionID: transactionID, revoked: true, upgraded: false
+        ))
+        XCTAssertTrue(SubscriptionEntitlement.isTerminalTransaction(
+            transactionID: transactionID, revoked: false, upgraded: true
+        ))
+        XCTAssertTrue(SubscriptionEntitlement.isTerminalTransaction(
+            transactionID: transactionID, revoked: false, upgraded: false,
+            status: .expired, statusTransactionID: transactionID
+        ))
+        XCTAssertFalse(SubscriptionEntitlement.isTerminalTransaction(
+            transactionID: transactionID, revoked: false, upgraded: false,
+            status: .expired, statusTransactionID: 20
+        ))
+        for status in [nil, .inGracePeriod, .inBillingRetryPeriod] as [Product.SubscriptionInfo.RenewalState?] {
+            XCTAssertFalse(SubscriptionEntitlement.isTerminalTransaction(
+                transactionID: transactionID, revoked: false, upgraded: false,
+                status: status, statusTransactionID: transactionID
+            ))
+        }
+    }
+
+    func testPartiallyLoadedCatalogRequiresVisibleProductVariant() {
+        let plan = StoreProductVersions(
+            product: StoreProduct(id: Self.monthly, isSubscription: true, iconSymbolName: "book"),
+            referralProduct: StoreProduct(id: "premium.monthly.referral", isSubscription: true, iconSymbolName: "book")
+        )
+        let regularOnly: Set<String> = [plan.product.id]
+        let referralOnly: Set<String> = [plan.referralProduct.id]
+        XCTAssertTrue(regularOnly.contains(plan.selectedProduct(pendingReferralCode: nil).id))
+        XCTAssertFalse(referralOnly.contains(plan.selectedProduct(pendingReferralCode: nil).id))
+        XCTAssertFalse(referralOnly.contains(plan.selectedProduct(pendingReferralCode: "").id))
+        XCTAssertTrue(referralOnly.contains(plan.selectedProduct(pendingReferralCode: "REFERRAL").id))
+        XCTAssertFalse(regularOnly.contains(plan.selectedProduct(pendingReferralCode: "REFERRAL").id))
+    }
+
+    @MainActor
+    func testRestoreRetriesAppleWhenExternalEntitlementIsUnavailable() async {
+        await withModel { model in
+            model.restoreRetryDelaysNanoseconds = [0]
+            var appleReads = 0
+            var externalReads = 0
+            model.isSubscribedFromElsewhereCallback = { _ in
+                externalReads += 1
+                throw FixtureError.offline
+            }
+            model.entitlementClient.current = {
+                appleReads += 1
+                return appleReads >= 2 ? [.verified(productID: Self.annual)] : []
+            }
+
+            let error = await model.restorePurchases()
+
+            XCTAssertNil(error)
+            XCTAssertTrue(model.isSubscribed)
+            XCTAssertEqual(appleReads, 2)
+            XCTAssertEqual(externalReads, 1)
+        }
+    }
+
+    @MainActor
+    func testRestoreUnlocksFromLocalEntitlementsWhenSyncIsCancelledOrFails() async {
+        await withModel { model in
+            var finishSweepCount = 0
+            model.entitlementClient.sync = { throw StoreKitError.userCancelled }
+            model.entitlementClient.current = { [.verified(productID: Self.annual)] }
+            model.entitlementClient.finishUnfinished = { _, _ in finishSweepCount += 1 }
+
+            let error = await model.restorePurchases()
+
+            XCTAssertNil(error)
+            XCTAssertNil(model.restorePurchasesError)
+            XCTAssertTrue(model.isSubscribed)
+            XCTAssertEqual(finishSweepCount, 1)
+            XCTAssertFalse(model.isRestoringPurchases)
+        }
+    }
+
+
+    @MainActor
+    func testStartupRecoversUnfinishedTransactionEvenIfAnExternalGrantReturnsFirst() async {
+        await withModel { model in
+            let appleStarted = EntitlementTestGate<Void>()
+            let releaseApple = EntitlementTestGate<[SubscriptionEntitlement]>()
+            let swept = EntitlementTestGate<Bool>()
+            model.entitlementClient.current = {
+                appleStarted.open(())
+                return await releaseApple.wait()
+            }
+            model.isSubscribedFromElsewhereCallback = { _ in true }
+            model.entitlementClient.finishUnfinished = { _, shouldFinish in
+                swept.open(shouldFinish(10, false) && !shouldFinish(20, false))
+            }
+
+            await model.reconcileEntitlements()
+            await appleStarted.wait()
+            XCTAssertTrue(model.isSubscribedFromElsewhere)
+            releaseApple.open([.verified(productID: Self.monthly, transactionID: 10)])
+            let exactTransactionWasSwept = await swept.wait()
+            XCTAssertTrue(exactTransactionWasSwept)
+        }
+    }
+
+    @MainActor
     private func withModel(defaults: UserDefaults? = nil, _ body: @MainActor (StoreViewModel) async -> Void) async {
         let suiteName = "LakeKit.SubscriptionEntitlementTests." + UUID().uuidString
         let isolatedDefaults = defaults ?? UserDefaults(suiteName: suiteName)!
@@ -1042,10 +1403,14 @@ final class SubscriptionEntitlementTests: XCTestCase {
         model.entitlementClient = .init(current: { [] }, sync: {}, updates: { _ in
             AsyncStream { $0.finish() }
         })
+        model.deliveryRetryDelaysNanoseconds = []
+        model.restoreRetryDelaysNanoseconds = []
+        model.coldLaunchRetryDelaysNanoseconds = []
         await body(model)
         // Fence any independent callback before restoring the process-wide ad fixture.
         model.invalidateExternalSubscription()
         model.entitlementClient.current = { [] }
+        model.entitlementClient.finishUnfinished = nil
         await model.reconcileEntitlements()
     }
 }

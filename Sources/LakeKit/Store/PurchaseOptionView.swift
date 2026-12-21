@@ -16,18 +16,10 @@ public struct PurchaseOptionView: View {
     
     @EnvironmentObject private var storeHelper: StoreHelper
     
-    private var hasValidReferralCode: Bool {
-        return !(pendingReferralCode?.isEmpty ?? true)
-    }
-    
     var storeProduct: StoreProduct {
-        if hasValidReferralCode {
-            return storeProductVersions.referralProduct
-        } else {
-            return storeProductVersions.product
-        }
+        storeProductVersions.selectedProduct(pendingReferralCode: pendingReferralCode)
     }
-    
+
     public var body: some View {
         if let product = storeProduct.product(storeHelper: storeHelper) {
             PurchaseOptionVersionView(
@@ -54,13 +46,43 @@ enum SubscriptionPurchasePolicy {
         entitlementState: SubscriptionEntitlementState,
         purchaseState: PurchaseState
     ) -> PurchaseState {
+        presentationState(
+            entitlementState: entitlementState,
+            appleEntitlementState: entitlementState,
+            externalEntitlementState: .inactive,
+            purchaseState: purchaseState,
+            isPendingForProduct: purchaseState == .pending
+        )
+    }
+
+    static func presentationState(
+        entitlementState: SubscriptionEntitlementState,
+        appleEntitlementState: SubscriptionEntitlementState,
+        externalEntitlementState: SubscriptionEntitlementState,
+        purchaseState: PurchaseState,
+        isPendingForProduct: Bool
+    ) -> PurchaseState {
         if purchaseState == .inProgress { return .inProgress }
-        if entitlementState == .active { return .purchased }
-        if purchaseState == .pending { return .pending }
-        switch entitlementState {
-        case .active: return .purchased
-        case .inactive: return .notPurchased
-        case .checking, .unavailable: return .unknown
+        if entitlementState == .active
+            || appleEntitlementState == .active
+            || externalEntitlementState == .active {
+            return .purchased
+        }
+        if isPendingForProduct { return .pending }
+        switch appleEntitlementState {
+        case .active:
+            return .purchased
+        case .inactive:
+            switch externalEntitlementState {
+            case .active:
+                return .purchased
+            case .inactive, .unavailable:
+                return .notPurchased
+            case .checking:
+                return .unknown
+            }
+        case .checking, .unavailable:
+            return .unknown
         }
     }
 }
@@ -208,10 +230,7 @@ fileprivate struct PurchaseOptionVersionView: View {
     
     var body: some View {
         let presentationState = product.type == .autoRenewable
-            ? SubscriptionPurchasePolicy.presentationState(
-                entitlementState: storeViewModel.entitlementState,
-                purchaseState: purchaseState
-            )
+            ? storeViewModel.subscriptionPurchasePresentation(for: product.id, purchaseState: purchaseState)
             : purchaseState
         let isPurchaseActive = product.type == .autoRenewable
             && (presentationState == .inProgress || presentationState == .pending)
