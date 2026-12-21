@@ -624,8 +624,7 @@ public struct StoreView: View {
 
     private func hasLoadedProducts(for storeProductVersions: [StoreProductVersions]) -> Bool {
         storeProductVersions.contains { versions in
-            versions.product(version: .product, storeHelper: storeHelper) != nil
-                || versions.product(version: .referralProduct, storeHelper: storeHelper) != nil
+            versions.selectedProduct(pendingReferralCode: pendingReferralCode).product(storeHelper: storeHelper) != nil
         }
     }
 

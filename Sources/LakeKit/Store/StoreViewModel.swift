@@ -95,6 +95,9 @@ public class StoreViewModel: NSObject, ObservableObject {
     // for a fresh model or a replacement account.
     private let subscriptionDefaults: UserDefaults
     var entitlementClient = SubscriptionEntitlementClient.live
+    var deliveryRetryDelaysNanoseconds: [UInt64] = [200_000_000, 500_000_000]
+    private var verifiedAppleTransactionIDs: Set<UInt64> = []
+    private var unfinishedSweepGeneration: UInt64?
     /// Bounded retries when StoreKit's local currentEntitlements cache lags briefly after AppStore.sync().
     var restoreRetryDelaysNanoseconds: [UInt64] = [300_000_000, 700_000_000]
     /// One-shot cold-launch retry when a prior persisted snapshot hints the device was subscribed,
@@ -106,7 +109,7 @@ public class StoreViewModel: NSObject, ObservableObject {
     var verifiedPurchaseGraceInterval: TimeInterval = 30
     var now: () -> Date = Date.init
     private struct RecentVerifiedPurchase {
-        let productID: String
+        let transactionID: UInt64
         let expirationDate: Date?
         let graceDeadline: Date
         let supersededGeneration: UInt64?
@@ -223,6 +226,7 @@ public class StoreViewModel: NSObject, ObservableObject {
                     self.purchaseError = nil
                     self.recordVerifiedPurchase(
                         productID: transaction.productID,
+                        transactionID: transaction.id,
                         revoked: transaction.revocationDate != nil,
                         upgraded: transaction.isUpgraded,
                         expirationDate: transaction.expirationDate
@@ -301,16 +305,27 @@ public class StoreViewModel: NSObject, ObservableObject {
             result = try await product.purchase(options: options)
             #endif
 
+            guard !Task.isCancelled else { return }
             switch result {
             case .success(.verified(let transaction)):
-                purchaseError = nil
-                setPurchaseState(.purchased)
-                recordVerifiedPurchase(
+                let delivered = recordVerifiedPurchase(
                     productID: transaction.productID,
+                    transactionID: transaction.id,
                     revoked: transaction.revocationDate != nil,
                     upgraded: transaction.isUpgraded,
                     expirationDate: transaction.expirationDate
                 )
+                if !delivered {
+                    await reconcileAppleDelivery(transactionID: transaction.id)
+                    guard !Task.isCancelled else { return }
+                    guard hasDeliveredAppleTransaction(transaction.id) else {
+                        setPurchaseState(.failedVerification)
+                        recordPurchaseOutcomeError(for: .failedVerification)
+                        return
+                    }
+                }
+                purchaseError = nil
+                setPurchaseState(.purchased)
                 await transaction.finish()
             case .success(.unverified(_, _)):
                 setPurchaseState(.failedVerification)
@@ -331,27 +346,30 @@ public class StoreViewModel: NSObject, ObservableObject {
 
     /// Immediately apply a StoreKit-verified subscription transaction returned directly by `purchase()`
     /// so a brief `Transaction.currentEntitlements` propagation lag cannot leave the user locked out.
+    @discardableResult
     func recordVerifiedPurchase(
         productID: String,
+        transactionID: UInt64,
         revoked: Bool = false,
         upgraded: Bool = false,
         expirationDate: Date? = nil
-    ) {
+    ) -> Bool {
         let currentDate = now()
         guard subscriptionProductIDs.contains(productID),
               !revoked,
               !upgraded,
               expirationDate.map({ $0 > currentDate }) ?? true else {
-            return
+            return false
         }
         recentVerifiedPurchase = RecentVerifiedPurchase(
-            productID: productID,
+            transactionID: transactionID,
             expirationDate: expirationDate,
             graceDeadline: currentDate.addingTimeInterval(verifiedPurchaseGraceInterval),
             supersededGeneration: appleRefreshPending ? subscriptionRefreshGeneration : nil
         )
         appleEntitlementState = .active
         publishCombinedEntitlementState()
+        return true
     }
 
     func isPurchasePending(for productID: String) -> Bool {
@@ -434,14 +452,21 @@ public class StoreViewModel: NSObject, ObservableObject {
 #if DEBUG
                 SubscriptionEntitlementDiagnostics.record("monitor dequeue")
 #endif
-                if let revokedProductID = update.revokedProductID,
-                   self?.recentVerifiedPurchase?.productID == revokedProductID {
+                if update.isTerminal, let transactionID = update.transactionID,
+                   self?.recentVerifiedPurchase?.transactionID == transactionID {
                     self?.recentVerifiedPurchase = nil
                 }
-                await self?.reconcileEntitlements(waitForExternal: false)
+                if let transactionID = update.transactionID, !update.isTerminal {
+                    await self?.reconcileAppleDelivery(transactionID: transactionID)
+                } else {
+                    await self?.reconcileEntitlements(waitForExternal: false)
+                }
                 guard let self, !Task.isCancelled else { break }
-                guard self.appleEntitlementState != .unavailable else { continue }
-                await update.finish?()
+                let delivered = update.transactionID.map { self.hasDeliveredAppleTransaction($0) } ?? false
+                if update.isTerminal || delivered {
+                    await update.finish?()
+                }
+                await self.finishUnfinishedAppleTransactions(excluding: update.transactionID)
             }
             self?.subscriptionMonitorTask = nil
         }
@@ -504,10 +529,51 @@ public class StoreViewModel: NSObject, ObservableObject {
     }
 
     public func reconcileEntitlements() async {
-        await reconcileEntitlements(waitForExternal: true)
+        await reconcileEntitlements(waitForExternal: true, recoverUnfinished: true)
+        if !appleRefreshPending {
+            await subscriptionRefreshTask?.value
+        }
     }
 
-    private func reconcileEntitlements(waitForExternal: Bool, includeExternal: Bool = true) async {
+    // Another subscription, even for the same product, does not confirm delivery.
+    private func hasDeliveredAppleTransaction(_ transactionID: UInt64) -> Bool {
+        !appleRefreshPending && verifiedAppleTransactionIDs.contains(transactionID)
+    }
+
+    private func reconcileAppleDelivery(transactionID: UInt64) async {
+        await reconcileEntitlements(waitForExternal: false)
+        for delay in deliveryRetryDelaysNanoseconds {
+            guard !Task.isCancelled, !hasDeliveredAppleTransaction(transactionID) else { return }
+            do {
+                try await Task.sleep(nanoseconds: delay)
+            } catch {
+                return
+            }
+            guard !hasDeliveredAppleTransaction(transactionID) else { return }
+            await reconcileEntitlements(waitForExternal: false, includeExternal: false)
+        }
+    }
+
+    private func finishUnfinishedAppleTransactions(excluding transactionID: UInt64? = nil) async {
+        let generation = subscriptionRefreshGeneration
+        guard !Task.isCancelled, !appleRefreshPending,
+              appleEntitlementState == .active || appleEntitlementState == .inactive,
+              let finishUnfinished = entitlementClient.finishUnfinished,
+              unfinishedSweepGeneration != generation else { return }
+        unfinishedSweepGeneration = generation
+        await finishUnfinished(subscriptionProductIDs) { id, isTerminal in
+            guard !Task.isCancelled, !self.appleRefreshPending,
+                  self.subscriptionRefreshGeneration == generation, id != transactionID else { return false }
+            return isTerminal || self.hasDeliveredAppleTransaction(id)
+        }
+    }
+
+    private func reconcileEntitlements(
+        waitForExternal: Bool,
+        includeExternal: Bool = true,
+        recoverUnfinished: Bool = false
+    ) async {
+        guard !Task.isCancelled else { return }
         subscriptionRefreshGeneration &+= 1
         let generation = subscriptionRefreshGeneration
 #if DEBUG
@@ -535,6 +601,9 @@ public class StoreViewModel: NSObject, ObservableObject {
         let appleTask = Task { @MainActor [weak self] in
             guard let self else { return }
             await self.readAppleEntitlements(generation: generation)
+            if recoverUnfinished, generation == self.subscriptionRefreshGeneration {
+                await self.finishUnfinishedAppleTransactions()
+            }
         }
         // Keep the Apple observer independent of a slow Manabi backend. Both
         // completions are fenced, including callbacks that ignore cancellation.
@@ -629,13 +698,16 @@ public class StoreViewModel: NSObject, ObservableObject {
 #endif
         guard generation == subscriptionRefreshGeneration, !Task.isCancelled else { return }
         hadPriorPersistedSubscriptionHint = false
+        let productIDs = subscriptionProductIDs
+        verifiedAppleTransactionIDs = Set((entitlements ?? []).lazy
+            .filter { productIDs.contains($0.productID) }.compactMap(\.verifiedTransactionID))
         if let recent = recentVerifiedPurchase {
             if recent.supersededGeneration == generation {
                 state = .active
             } else {
                 let currentDate = now()
-                let matchingSeen = entitlements?.contains { $0.productID == recent.productID } ?? false
-                if matchingSeen || state == .active {
+                let matchingSeen = entitlements?.contains { $0.transactionID == recent.transactionID } ?? false
+                if matchingSeen {
                     recentVerifiedPurchase = nil
                 } else if entitlements != nil,
                           currentDate < recent.graceDeadline,
@@ -797,7 +869,7 @@ public class StoreViewModel: NSObject, ObservableObject {
         do {
             try await entitlementClient.sync()
             recentVerifiedPurchase = nil
-            await reconcileEntitlements()
+            await reconcileEntitlements(waitForExternal: true)
             if entitlementState != .active && entitlementState != .checking && appleEntitlementState == .inactive {
                 for delay in restoreRetryDelaysNanoseconds {
                     guard !Task.isCancelled else { break }
@@ -833,7 +905,7 @@ public class StoreViewModel: NSObject, ObservableObject {
             // StoreKit 2 syncs entitlements in the background; if sync() fails or is
             // cancelled while not yet subscribed, still check local currentEntitlements.
             if !isSubscribed {
-                await reconcileEntitlements()
+                await reconcileEntitlements(waitForExternal: true)
                 if entitlementState == .active {
                     await finishUnfinishedAppleTransactions()
                     return nil
@@ -844,18 +916,6 @@ public class StoreViewModel: NSObject, ObservableObject {
                 return "Restore was cancelled. Please try again to restore your purchases."
             }
             return error.localizedDescription
-        }
-    }
-
-    private func finishUnfinishedAppleTransactions() async {
-        guard !appleRefreshPending else { return }
-        switch appleEntitlementState {
-        case .active:
-            await entitlementClient.finishUnfinished?(subscriptionProductIDs)
-        case .inactive:
-            await entitlementClient.finishTerminalUnfinished?(subscriptionProductIDs)
-        case .checking, .unavailable:
-            break
         }
     }
 
@@ -929,14 +989,12 @@ public struct StoreProductVersions: Identifiable {
         self.referralProduct = referralProduct
     }
     
-    func product(version: StoreProductVersion, storeHelper: StoreHelper) -> Product? {
-        let product: StoreProduct
-        switch version {
-        case .product:
-            product = self.product
-        case .referralProduct:
-            product = referralProduct
+    func selectedProduct(pendingReferralCode: String?) -> StoreProduct {
+#if DEBUG
+        if let pendingReferralCode, !pendingReferralCode.isEmpty {
+            return referralProduct
         }
-        return storeHelper.product(from: product.id)
+#endif
+        return product
     }
 }

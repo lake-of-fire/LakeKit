@@ -16,22 +16,10 @@ public struct PurchaseOptionView: View {
     
     @EnvironmentObject private var storeHelper: StoreHelper
     
-    private var hasValidReferralCode: Bool {
-#if DEBUG
-        return !(pendingReferralCode?.isEmpty ?? true)
-#else
-        return false
-#endif
-    }
-    
     var storeProduct: StoreProduct {
-        if hasValidReferralCode {
-            return storeProductVersions.referralProduct
-        } else {
-            return storeProductVersions.product
-        }
+        storeProductVersions.selectedProduct(pendingReferralCode: pendingReferralCode)
     }
-    
+
     public var body: some View {
         if let product = storeProduct.product(storeHelper: storeHelper) {
             PurchaseOptionVersionView(
