@@ -275,6 +275,23 @@ final class SessionCredentialPersistenceTests: XCTestCase {
     }
 
     @MainActor
+    func testLateAuthenticationCancellationPreservesConfirmedLoginAndGeneration() {
+        let store = InMemoryCredentialStore()
+        let session = makeSession(using: store)
+        session.authenticated(authToken: "confirmed-token", userID: 42)
+        let snapshot = session.accountSessionSnapshot
+        let access = AccountSessionAccess(session: session)
+
+        session.cancelAuthentication()
+
+        XCTAssertEqual(session.accountSessionSnapshot, snapshot)
+        XCTAssertEqual(access.authorization(ifCurrent: snapshot)?.authToken, "confirmed-token")
+        let restarted = makeSession(using: store)
+        XCTAssertEqual(restarted.userID, 42)
+        XCTAssertEqual(AccountSessionAccess(session: restarted).authorization?.authToken, "confirmed-token")
+    }
+
+    @MainActor
     func testLogoutDeletionFailureRetainsDurableCurrentSession() {
         let store = InMemoryCredentialStore()
         let session = makeSession(using: store)

@@ -430,10 +430,13 @@ public class Session: ObservableObject {
         )
     }
     
+    @MainActor
     public func cancelAuthentication(error: Error? = nil) {
-        _ = settleSignedOut(
-            completingAuthenticationWaitersWith:
-                .failure(error ?? SessionError.notAuthenticatedAsRequired)
+        if !isAuthenticated {
+            settleAuthenticationState(preservingCurrentSessionOnTransientRead: true)
+        }
+        completeAuthenticationWaiters(
+            with: .failure(error ?? SessionError.notAuthenticatedAsRequired)
         )
     }
 
@@ -568,9 +571,7 @@ public struct LakeAuthenticationSessionModifier: ViewModifier {
                 WebAuthenticationSession(url: URL(string: "https://manabi.io/accounts/signup/?next=/accounts/native-app-login-redirect/manabireader/")!, callbackURLScheme: "manabireader") { callbackURL, error in
                     if let error {
                         print(error)
-                        if !session.isAuthenticated {
-                            session.cancelAuthentication(error: error)
-                        }
+                        session.cancelAuthentication(error: error)
                         return
                     }
                     guard let callbackURL = callbackURL, let components = NSURLComponents(url: callbackURL, resolvingAgainstBaseURL: true), let scheme = components.scheme, scheme == "manabireader", let host = components.host else {

@@ -150,12 +150,9 @@ public final class Logger: @unchecked Sendable /*: ObservableObject*/ {
         if DispatchQueue.getSpecific(key: fileIOQueueKey) != nil {
             return try work()
         }
-        if Thread.isMainThread {
-            return try fileIOQueue.sync {
-                try work()
-            }
+        return try fileIOQueue.sync {
+            try work()
         }
-        return try work()
     }
 
     // This method throws in theory, but not in practice.
