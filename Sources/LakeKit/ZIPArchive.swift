@@ -10,14 +10,23 @@ public enum FileNameSanitizer {
         let illegalCharacters = CharacterSet(charactersIn: "/\\:")
             .union(.newlines)
             .union(.controlCharacters)
+        let trimCharacters = CharacterSet.whitespacesAndNewlines
+            .union(CharacterSet(charactersIn: "."))
         let sanitized = value
             .components(separatedBy: illegalCharacters)
             .joined(separator: "-")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .trimmingCharacters(in: CharacterSet(charactersIn: "."))
+            .trimmingCharacters(in: trimCharacters)
         let fallback = fallback.isEmpty ? "File" : fallback
         let baseName = sanitized.isEmpty ? fallback : sanitized
-        return String(baseName.prefix(180))
+        var truncated = ""
+        var utf8Count = 0
+        for character in baseName {
+            let charBytes = character.utf8.count
+            if utf8Count + charBytes > 180 { break }
+            truncated.append(character)
+            utf8Count += charBytes
+        }
+        return truncated.isEmpty ? fallback : truncated
     }
 }
 

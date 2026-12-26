@@ -120,4 +120,25 @@ final class FileDownloadExporterTests: XCTestCase {
         XCTAssertEqual(document.fileURL.lastPathComponent, "Volume 1.epub")
         XCTAssertEqual(try Data(contentsOf: document.fileURL), Data("epub-bytes".utf8))
     }
+
+    func testFileNameSanitizerTrimsDotsAndWhitespaceAndBoundsUTF8Bytes() throws {
+        XCTAssertEqual(FileNameSanitizer.sanitizedBaseName(".   .", fallback: "Archive"), "Archive")
+        XCTAssertEqual(FileNameSanitizer.sanitizedBaseName("  . . \n . ", fallback: "Fallback"), "Fallback")
+
+        let longJapaneseTitle = String(repeating: "日本語", count: 40)
+        let sanitized = FileNameSanitizer.sanitizedBaseName(longJapaneseTitle, fallback: "Archive")
+        XCTAssertLessThanOrEqual(sanitized.utf8.count, 180)
+        XCTAssertFalse(sanitized.isEmpty)
+
+        let archive = ZIPArchive(title: longJapaneseTitle, content: Data("zip-bytes".utf8))
+        let fileURL = try archive.writeTransferFile()
+        defer { try? FileManager.default.removeItem(at: fileURL.deletingLastPathComponent()) }
+        XCTAssertEqual(try Data(contentsOf: fileURL), Data("zip-bytes".utf8))
+        XCTAssertLessThanOrEqual(fileURL.lastPathComponent.utf8.count, 255)
+
+        let emojiTitle = String(repeating: "🇯🇵", count: 50)
+        let sanitizedEmoji = FileNameSanitizer.sanitizedBaseName(emojiTitle, fallback: "Archive")
+        XCTAssertLessThanOrEqual(sanitizedEmoji.utf8.count, 180)
+        XCTAssertTrue(sanitizedEmoji.allSatisfy { $0 == "🇯🇵" })
+    }
 }
