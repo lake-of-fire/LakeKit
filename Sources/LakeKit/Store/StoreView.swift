@@ -723,8 +723,10 @@ public struct StoreView: View {
                         scrollValue: scrollValue
                     )
                 }
+#if DEBUG
                 AddReferralCodeButton()
                     .padding(.top, 3)
+#endif
             }
             .padding(.horizontal, 8)
             .padding(.vertical, 16)
@@ -876,8 +878,10 @@ public struct StoreView: View {
                                                 maxWidth: storeOptionsMaxWidth(geometrySize: geometry.size)
                                             )
                                             
+#if DEBUG
                                             AddReferralCodeButton()
                                                 .padding(.top, 16)
+#endif
                                         }
                                         .padding(.top, 5)
                                     })
@@ -925,6 +929,14 @@ public struct StoreView: View {
         }
         .onReceive(storeHelper.$products.dropFirst()) { _ in
             isRetryingProducts = false
+        }
+        .onAppear {
+            if !storeViewModel.isRestoringPurchases {
+                storeViewModel.restorePurchasesError = nil
+            }
+            if storeViewModel.purchaseState != .inProgress {
+                storeViewModel.purchaseError = nil
+            }
         }
         .task { @MainActor in
             if !storeHelper.hasProducts && !storeHelper.isRefreshingProducts {
