@@ -190,7 +190,6 @@ public class StoreViewModel: NSObject, ObservableObject {
     
     @MainActor
     public func productSubscriptionInfo(productID: String, storeHelper: StoreHelper) async -> PrePurchaseSubscriptionInfo? {
-        let productIDs = (products + studentProducts).map { $0.id }
         let priceViewModel = PriceViewModel(storeHelper: storeHelper, purchaseState: .constant(.notStarted))
         let prePurchaseSubInfo = await priceViewModel.getPrePurchaseSubscriptionInfo(productId: productID)
         return prePurchaseSubInfo
