@@ -490,6 +490,7 @@ public struct StoreView: View {
     @State private var isStudentDiscountExpanded = false
     @State private var purchaseOptionsMaxHeight: CGFloat = 0
     @State private var isRetryingProducts = false
+    @State private var hasReportedPaywallPresentation = false
     
     public var productGridColumns: [GridItem] {
 #if os(iOS)
@@ -906,6 +907,10 @@ public struct StoreView: View {
             }
         }
         .onAppear {
+            if isPresented, !storeViewModel.isSubscribed, !hasReportedPaywallPresentation {
+                hasReportedPaywallPresentation = true
+                storeViewModel.onPaywallPresented?()
+            }
             storeViewModel.clearPendingPurchaseState()
             if !storeViewModel.isRestoringPurchases {
                 storeViewModel.restorePurchasesError = nil

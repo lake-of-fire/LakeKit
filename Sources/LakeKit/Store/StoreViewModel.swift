@@ -21,8 +21,25 @@ public class AdsViewModel: NSObject, ObservableObject {
     @Published public var showAds = true
 }
 
+public enum SubscriptionPurchaseOutcome: Equatable, Sendable {
+    case trial
+    case paid
+    case verifiedUnknown
+    case pending
+    case cancelled
+    case failed
+
+    static func delivered(isFreeTrial: Bool, price: Decimal?) -> Self {
+        if isFreeTrial { return .trial }
+        if let price, price > 0 { return .paid }
+        return .verifiedUnknown
+    }
+}
+
 @MainActor
 public class StoreViewModel: NSObject, ObservableObject {
+    public typealias SubscriptionPurchaseCompletion = @MainActor (SubscriptionPurchaseOutcome) -> Void
+
     /// Validates and reserves  a referral code asynchronously.
     let reserveReferralCodeForPurchase: (String, UUID) async throws -> Void
     /// For server overrides, other apps, etc.
@@ -34,6 +51,8 @@ public class StoreViewModel: NSObject, ObservableObject {
     @Published public private(set) var isRestoringPurchases = false
     
     let satisfyingPrerequisite: () async -> Bool
+    let onPaywallPresented: (@MainActor () -> Void)?
+    private let onSubscriptionPurchaseStarted: (@MainActor () -> SubscriptionPurchaseCompletion?)?
     
     let highlightedProductID: String
     @Published public var products: [StoreProductVersions]
@@ -152,9 +171,13 @@ public class StoreViewModel: NSObject, ObservableObject {
         isSubscribedFromElsewhereCallback: ((StoreViewModel) async throws -> Bool)? = nil,
         reserveReferralCodeForPurchase: @escaping (String, UUID) async throws -> Void = { _, _ in },
         additionalSubscriptionProductIDs: Set<String> = [],
-        subscriptionDefaults: UserDefaults = .standard
+        subscriptionDefaults: UserDefaults = .standard,
+        onPaywallPresented: (@MainActor () -> Void)? = nil,
+        onSubscriptionPurchaseStarted: (@MainActor () -> SubscriptionPurchaseCompletion?)? = nil
     ) {
         self.satisfyingPrerequisite = satisfyingPrerequisite
+        self.onPaywallPresented = onPaywallPresented
+        self.onSubscriptionPurchaseStarted = onSubscriptionPurchaseStarted
         self.products = products
         self.studentProducts = studentProducts
         self.highlightedProductID = highlightedProductID
@@ -210,12 +233,20 @@ public class StoreViewModel: NSObject, ObservableObject {
     @MainActor
     public func purchase(storeProduct: StoreProduct, storeKitProduct: Product, priceViewModel: PriceViewModel) {
         guard storeProduct.filterPurchase(storeProduct) else { return }
+        if storeKitProduct.type == .autoRenewable {
+            admitPurchase(productID: storeKitProduct.id) {
+                let report = self.onSubscriptionPurchaseStarted?()
+                return {
+                    let appAccountToken = Self.getOrCreateAppAccountToken()
+                    if let outcome = await self.purchaseSubscription(storeKitProduct, appAccountToken: appAccountToken) {
+                        report?(outcome)
+                    }
+                }
+            }
+            return
+        }
         performPurchase(productID: storeKitProduct.id) {
             let appAccountToken = Self.getOrCreateAppAccountToken()
-            if storeKitProduct.type == .autoRenewable {
-                await self.purchaseSubscription(storeKitProduct, appAccountToken: appAccountToken)
-                return
-            }
             do {
                 let purchaseResult = try await priceViewModel.storeHelper.purchase(storeKitProduct, options: [
                     .appAccountToken(appAccountToken),
@@ -264,24 +295,26 @@ public class StoreViewModel: NSObject, ObservableObject {
         }
     }
 
-    func recordPurchaseThrownError(_ error: Error) {
+    @discardableResult
+    func recordPurchaseThrownError(_ error: Error) -> SubscriptionPurchaseOutcome {
         if Self.isUserCancelledStoreError(error) {
             setPurchaseState(.cancelled)
             purchaseError = nil
-            return
+            return .cancelled
         }
         setPurchaseState(.failed)
         let message = error.localizedDescription.trimmingCharacters(in: .whitespacesAndNewlines)
         purchaseError = message.isEmpty ? "Your purchase could not be completed. Please try again." : message
+        return .failed
     }
 
     /// Purchases an auto-renewable subscription directly through StoreKit 2 with explicit scene/window
     /// confirmation context (avoiding iOS 18 scene-lookup failures) and grants access before finishing.
-    private func purchaseSubscription(_ product: Product, appAccountToken: UUID) async {
+    private func purchaseSubscription(_ product: Product, appAccountToken: UUID) async -> SubscriptionPurchaseOutcome? {
         guard AppStore.canMakePayments else {
             setPurchaseState(.userCannotMakePayments)
             recordPurchaseOutcomeError(for: .userCannotMakePayments)
-            return
+            return .failed
         }
         let options: Set<Product.PurchaseOption> = [.appAccountToken(appAccountToken)]
         do {
@@ -305,7 +338,7 @@ public class StoreViewModel: NSObject, ObservableObject {
             result = try await product.purchase(options: options)
             #endif
 
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled else { return nil }
             switch result {
             case .success(.verified(let transaction)):
                 let delivered = recordVerifiedPurchase(
@@ -317,31 +350,47 @@ public class StoreViewModel: NSObject, ObservableObject {
                 )
                 if !delivered {
                     await reconcileAppleDelivery(transactionID: transaction.id)
-                    guard !Task.isCancelled else { return }
+                    guard !Task.isCancelled else { return nil }
                     guard hasDeliveredAppleTransaction(transaction.id) else {
                         setPurchaseState(.failedVerification)
                         recordPurchaseOutcomeError(for: .failedVerification)
-                        return
+                        return .failed
                     }
                 }
                 purchaseError = nil
                 setPurchaseState(.purchased)
                 await transaction.finish()
+                return Self.deliveredSubscriptionOutcome(for: transaction)
             case .success(.unverified(_, _)):
                 setPurchaseState(.failedVerification)
                 recordPurchaseOutcomeError(for: .failedVerification)
+                return .failed
             case .pending:
                 purchaseError = nil
                 setPurchaseState(.pending)
+                return .pending
             case .userCancelled:
                 purchaseError = nil
                 setPurchaseState(.cancelled)
+                return .cancelled
             @unknown default:
                 setPurchaseState(.unknown)
+                return .failed
             }
         } catch {
-            recordPurchaseThrownError(error)
+            let outcome = recordPurchaseThrownError(error)
+            return Task.isCancelled ? nil : outcome
         }
+    }
+
+    private static func deliveredSubscriptionOutcome(for transaction: StoreKit.Transaction) -> SubscriptionPurchaseOutcome {
+        let isFreeTrial: Bool
+        if #available(iOS 17.2, macOS 14.2, *) {
+            isFreeTrial = transaction.offer?.paymentMode == .freeTrial
+        } else {
+            isFreeTrial = transaction.offerPaymentModeStringRepresentation == "FREE_TRIAL"
+        }
+        return .delivered(isFreeTrial: isFreeTrial, price: transaction.price)
     }
 
     /// Immediately apply a StoreKit-verified subscription transaction returned directly by `purchase()`
@@ -386,13 +435,20 @@ public class StoreViewModel: NSObject, ObservableObject {
         pendingPurchaseProductID = nil
     }
 
-    /// Admit one purchase operation at a time, including taps whose async
-    /// prerequisite checks complete while an earlier purchase is still active.
     @discardableResult
     @MainActor
     func performPurchase(
         productID: String? = nil,
         _ operation: @escaping @MainActor () async -> Void
+    ) -> Bool {
+        admitPurchase(productID: productID) { operation }
+    }
+
+    /// Admit one purchase at a time and snapshot any state the operation needs before its first actor hop.
+    @discardableResult
+    func admitPurchase(
+        productID: String?,
+        prepareOperation: () -> (@MainActor () async -> Void)
     ) -> Bool {
         guard purchaseTask == nil, purchaseState != .inProgress else {
             return false
@@ -409,6 +465,7 @@ public class StoreViewModel: NSObject, ObservableObject {
         pendingPurchaseProductID = nil
         purchaseError = nil
         purchaseState = .inProgress
+        let operation = prepareOperation()
         purchaseTask = Task { @MainActor [weak self] in
             guard let self else { return }
             defer {

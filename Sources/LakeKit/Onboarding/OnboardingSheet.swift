@@ -247,7 +247,7 @@ struct OnboardingPrimaryButtons: View {
     let skipRequiredAction: () -> Void
     let skipOptionalAction: () -> Void
     let performPrimaryAction: (@escaping () -> Void) -> Void
-    @Binding var isPresentingSheet: Bool
+    let onCompleteOnboarding: () -> Void
     @Binding var isPresentingStoreSheet: Bool
     @Binding var navigationPath: [String]
     var glowsPrimaryAction = false
@@ -255,8 +255,6 @@ struct OnboardingPrimaryButtons: View {
     var primaryActionTransition: AnyTransition = .move(edge: .bottom).combined(with: .opacity)
 
     @State private var highlightedProduct: PrePurchaseSubscriptionInfo?
-    @AppStorage("hasSeenOnboarding") var hasSeenOnboarding = false
-    @AppStorage("hasRespondedToOnboarding") var hasRespondedToOnboarding = false
     @EnvironmentObject private var storeViewModel: StoreViewModel
     @EnvironmentObject private var storeHelper: StoreHelper
     @ObservedObject private var adsViewModel = AdsViewModel.shared
@@ -452,9 +450,7 @@ struct OnboardingPrimaryButtons: View {
         if adsViewModel.showAds {
             isPresentingStoreSheet = true
         } else {
-            hasSeenOnboarding = true
-            hasRespondedToOnboarding = true
-            isPresentingSheet = false
+            onCompleteOnboarding()
         }
     }
 
@@ -581,6 +577,18 @@ public enum OnboardingIntroReadinessNotification {
     }
 }
 
+public enum OnboardingPresentationEntry {
+    case initial
+    case replay
+}
+
+public enum OnboardingPresentationEvent {
+    case cardVisibilityChanged(String?)
+    case cardNavigated(from: String, to: String, isGoingBack: Bool)
+    case completed
+    case skipped
+}
+
 /// Reconcile one presentation's position when optional cards enter or leave.
 /// Prefer the nearest surviving prior page on a tie so removal cannot skip an
 /// intervening setup step. Reordering alone preserves the selected card.
@@ -651,6 +659,9 @@ struct OnboardingCardsView<CardContent: View, RequiredActionContent: View>: View
     @Binding var isPresentingStoreSheet: Bool
     @Binding var scrolledID: String?
     let onSkipOnboarding: () -> Void
+    let onCompleteOnboarding: () -> Void
+    let onPresentationEvent: (@MainActor (OnboardingPresentationEvent) -> Void)?
+    let introFooter: (@MainActor () -> AnyView)?
     let onRequiredAction: (OnboardingCard, @escaping () -> Void) -> Void
     let onSkipOptionalAction: (OnboardingCard, @escaping () -> Void) -> Void
     let onPrimaryAction: (OnboardingCard, @escaping () -> Void) -> Void
@@ -668,9 +679,8 @@ struct OnboardingCardsView<CardContent: View, RequiredActionContent: View>: View
     @State private var introReveal = OnboardingIntroRevealState()
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.onboardingPresentationID) private var presentationID
+    @Environment(\.scenePhase) private var scenePhase
     @State private var introFeatureAnimationTask: Task<Void, Never>?
-    @AppStorage("hasSeenOnboarding") private var hasSeenOnboarding = false
-    @AppStorage("hasRespondedToOnboarding") private var hasRespondedToOnboarding = false
 
     private var currentCard: OnboardingCard? {
         guard let scrolledID else { return cards.first }
@@ -687,6 +697,12 @@ struct OnboardingCardsView<CardContent: View, RequiredActionContent: View>: View
 
     private var shouldGateFullScreenIntro: Bool {
         isShowingFullScreenIntro && !isFullScreenIntroVideoReady
+    }
+
+    private var visibleCardID: String? {
+        guard isPresentingSheet, scenePhase == .active, navigationPath.isEmpty, !isPresentingStoreSheet,
+              presentedRequiredActionCard == nil, !shouldGateFullScreenIntro else { return nil }
+        return currentCard?.id
     }
 
 #if os(iOS)
@@ -904,6 +920,14 @@ struct OnboardingCardsView<CardContent: View, RequiredActionContent: View>: View
                     ProgressView()
                         .controlSize(.large)
                         .tint(.white)
+                } else if introFooter != nil {
+                    GeometryReader { geometry in
+                        ScrollView(showsIndicators: false) {
+                            introHeroContent
+                                .frame(maxWidth: .infinity)
+                                .frame(minHeight: geometry.size.height)
+                        }
+                    }
                 } else {
                     GeometryReader { geometry in
                         let topBoundary = geometry.safeAreaInsets.top + 50
@@ -1139,7 +1163,7 @@ struct OnboardingCardsView<CardContent: View, RequiredActionContent: View>: View
             skipRequiredAction: skipRequiredAction,
             skipOptionalAction: skipOptionalAction,
             performPrimaryAction: performPrimaryAction,
-            isPresentingSheet: $isPresentingSheet,
+            onCompleteOnboarding: onCompleteOnboarding,
             isPresentingStoreSheet: $isPresentingStoreSheet,
             navigationPath: $navigationPath,
             glowsPrimaryAction: shouldGlowPrimaryAction,
@@ -1175,6 +1199,11 @@ struct OnboardingCardsView<CardContent: View, RequiredActionContent: View>: View
                 }
 
                 if isShowingFullScreenIntro {
+                    if introReveal.isPrimaryButtonVisible, let introFooter {
+                        introFooter()
+                            .frame(maxWidth: 520)
+                            .environment(\.colorScheme, .dark)
+                    }
                     primaryButtonsView(primaryActionTransition: .identity)
                         .compositingGroup()
                         .opacity(introReveal.isPrimaryButtonVisible ? 1 : 0)
@@ -1270,6 +1299,10 @@ struct OnboardingCardsView<CardContent: View, RequiredActionContent: View>: View
         .onAppear {
             ensureInitialScrolledID()
             scheduleIntroFeatureAnimationIfNeeded()
+            onPresentationEvent?(.cardVisibilityChanged(visibleCardID))
+        }
+        .onChange(of: visibleCardID) { id in
+            onPresentationEvent?(.cardVisibilityChanged(id))
         }
         .onChange(of: cards.map(\.id)) { [previousCardIDs = cards.map(\.id)] cardIDs in
             reconcileCardSelection(previousCardIDs: previousCardIDs, cardIDs: cardIDs)
@@ -1307,6 +1340,7 @@ struct OnboardingCardsView<CardContent: View, RequiredActionContent: View>: View
         .onDisappear {
             introFeatureAnimationTask?.cancel()
             introFeatureAnimationTask = nil
+            onPresentationEvent?(.cardVisibilityChanged(nil))
         }
         .sheet(item: $presentedRequiredActionCard, onDismiss: completePresentedRequiredAction) { card in
             requiredActionContent(card)
@@ -1452,13 +1486,16 @@ struct OnboardingCardsView<CardContent: View, RequiredActionContent: View>: View
     }
 
     private func selectCard(_ id: String) {
-        guard cards.contains(where: { $0.id == id }) else { return }
+        guard scrolledID != id, let nextIndex = cards.firstIndex(where: { $0.id == id }) else { return }
+        let previousCardID = visibleCardID
         let currentIndex = currentIndex ?? cards.startIndex
-        let nextIndex = cards.firstIndex(where: { $0.id == id }) ?? currentIndex
         transitionDirection = nextIndex >= currentIndex ? 1 : -1
 
         withAnimation(.spring(response: 0.46, dampingFraction: 0.86, blendDuration: 0.04)) {
             scrolledID = id
+        }
+        if let previousCardID, previousCardID != id {
+            onPresentationEvent?(.cardNavigated(from: previousCardID, to: id, isGoingBack: nextIndex < currentIndex))
         }
     }
 
@@ -1507,7 +1544,7 @@ struct OnboardingCardsView<CardContent: View, RequiredActionContent: View>: View
             if canAdvanceOnboarding {
                 advanceOnboarding()
             } else {
-                finishOnboarding()
+                onCompleteOnboarding()
             }
         }
     }
@@ -1527,16 +1564,10 @@ struct OnboardingCardsView<CardContent: View, RequiredActionContent: View>: View
         if canAdvanceOnboarding {
             advanceOnboarding()
         } else {
-            finishOnboarding()
+            onCompleteOnboarding()
         }
     }
 
-    private func finishOnboarding() {
-        hasSeenOnboarding = true
-        hasRespondedToOnboarding = true
-        isPresentingSheet = false
-    }
-    
     init(
         cards: [OnboardingCard],
         isPresentingSheet: Binding<Bool>,
@@ -1545,6 +1576,9 @@ struct OnboardingCardsView<CardContent: View, RequiredActionContent: View>: View
         navigationPath: Binding<[String]>,
         scrolledID: Binding<String?>,
         onSkipOnboarding: @escaping () -> Void,
+        onCompleteOnboarding: @escaping () -> Void,
+        onPresentationEvent: (@MainActor (OnboardingPresentationEvent) -> Void)?,
+        introFooter: (@MainActor () -> AnyView)?,
         onRequiredAction: @escaping (OnboardingCard, @escaping () -> Void) -> Void,
         onSkipOptionalAction: @escaping (OnboardingCard, @escaping () -> Void) -> Void,
         onPrimaryAction: @escaping (OnboardingCard, @escaping () -> Void) -> Void,
@@ -1558,6 +1592,9 @@ struct OnboardingCardsView<CardContent: View, RequiredActionContent: View>: View
         _navigationPath = navigationPath
         _scrolledID = scrolledID
         self.onSkipOnboarding = onSkipOnboarding
+        self.onCompleteOnboarding = onCompleteOnboarding
+        self.onPresentationEvent = onPresentationEvent
+        self.introFooter = introFooter
         self.onRequiredAction = onRequiredAction
         self.onSkipOptionalAction = onSkipOptionalAction
         self.onPrimaryAction = onPrimaryAction
@@ -1573,6 +1610,9 @@ struct OnboardingView<CardContent: View, RequiredActionContent: View>: View {
     @Binding var isFinished: Bool
     @Binding var isPresentingStoreSheet: Bool
     let onSkipOnboarding: () -> Void
+    let onCompleteOnboarding: () -> Void
+    let onPresentationEvent: (@MainActor (OnboardingPresentationEvent) -> Void)?
+    let introFooter: (@MainActor () -> AnyView)?
     let onRequiredAction: (OnboardingCard, @escaping () -> Void) -> Void
     let onSkipOptionalAction: (OnboardingCard, @escaping () -> Void) -> Void
     let onPrimaryAction: (OnboardingCard, @escaping () -> Void) -> Void
@@ -1586,8 +1626,6 @@ struct OnboardingView<CardContent: View, RequiredActionContent: View>: View {
     @State private var selectedCardID: String?
     @State private var highlightedProduct: PrePurchaseSubscriptionInfo?
     @State private var hasPresentedStoreSheet = false
-    @AppStorage("hasSeenOnboarding") private var hasSeenOnboarding = false
-    @AppStorage("hasRespondedToOnboarding") private var hasRespondedToOnboarding = false
 
     private var isShowingLastCard: Bool {
         isFinished || (selectedCardID != nil && selectedCardID == cards.last?.id)
@@ -1602,6 +1640,9 @@ struct OnboardingView<CardContent: View, RequiredActionContent: View>: View {
             navigationPath: $navigationPath,
             scrolledID: $selectedCardID,
             onSkipOnboarding: onSkipOnboarding,
+            onCompleteOnboarding: onCompleteOnboarding,
+            onPresentationEvent: onPresentationEvent,
+            introFooter: introFooter,
             onRequiredAction: onRequiredAction,
             onSkipOptionalAction: onSkipOptionalAction,
             onPrimaryAction: onPrimaryAction,
@@ -1617,8 +1658,8 @@ struct OnboardingView<CardContent: View, RequiredActionContent: View>: View {
                         case "free-mode":
                             OnboardingFreeModeView(
                                 highlightedProduct: highlightedProduct,
-                                isPresentingSheet: $isPresentingSheet,
-                                isPresentingStoreSheet: $isPresentingStoreSheet
+                                isPresentingStoreSheet: $isPresentingStoreSheet,
+                                onCompleteOnboarding: onCompleteOnboarding
                             )
                     default: EmptyView()
                     }
@@ -1631,8 +1672,8 @@ struct OnboardingView<CardContent: View, RequiredActionContent: View>: View {
                         case "free-mode":
                             OnboardingFreeModeView(
                                 highlightedProduct: highlightedProduct,
-                                isPresentingSheet: $isPresentingSheet,
-                                isPresentingStoreSheet: $isPresentingStoreSheet
+                                isPresentingStoreSheet: $isPresentingStoreSheet,
+                                onCompleteOnboarding: onCompleteOnboarding
                             )
                     default: EmptyView()
                     }
@@ -1663,9 +1704,7 @@ struct OnboardingView<CardContent: View, RequiredActionContent: View>: View {
             guard hasPresentedStoreSheet, isShowingLastCard, !isPresentingStoreSheet else { return }
             guard storeViewModel.isSubscribed || storeViewModel.isSubscribedFromElsewhere || !AdsViewModel.shared.showAds else { return }
 
-            hasSeenOnboarding = true
-            hasRespondedToOnboarding = true
-            isPresentingSheet = false
+            onCompleteOnboarding()
         }
     }
     
@@ -1687,6 +1726,9 @@ struct OnboardingView<CardContent: View, RequiredActionContent: View>: View {
         isFinished: Binding<Bool>,
         isPresentingStoreSheet: Binding<Bool>,
         onSkipOnboarding: @escaping () -> Void,
+        onCompleteOnboarding: @escaping () -> Void,
+        onPresentationEvent: (@MainActor (OnboardingPresentationEvent) -> Void)?,
+        introFooter: (@MainActor () -> AnyView)?,
         onRequiredAction: @escaping (OnboardingCard, @escaping () -> Void) -> Void,
         onSkipOptionalAction: @escaping (OnboardingCard, @escaping () -> Void) -> Void,
         onPrimaryAction: @escaping (OnboardingCard, @escaping () -> Void) -> Void,
@@ -1698,6 +1740,9 @@ struct OnboardingView<CardContent: View, RequiredActionContent: View>: View {
         _isFinished = isFinished
         _isPresentingStoreSheet = isPresentingStoreSheet
         self.onSkipOnboarding = onSkipOnboarding
+        self.onCompleteOnboarding = onCompleteOnboarding
+        self.onPresentationEvent = onPresentationEvent
+        self.introFooter = introFooter
         self.onRequiredAction = onRequiredAction
         self.onSkipOptionalAction = onSkipOptionalAction
         self.onPrimaryAction = onPrimaryAction
@@ -2193,6 +2238,8 @@ public struct OnboardingSheet<CardContent: View, RequiredActionContent: View>: V
     let onInitialPresentationResolved: () -> Void
     let onPresentationWillBegin: () -> Void
     let onPresentationDidEnd: () -> Void
+    let onPresentationEvent: (@MainActor (OnboardingPresentationEntry, OnboardingPresentationEvent) -> Void)?
+    let introFooter: (@MainActor () -> AnyView)?
     let onRequiredAction: (OnboardingCard, @escaping () -> Void) -> Void
     let onSkipOptionalAction: (OnboardingCard, @escaping () -> Void) -> Void
     let onPrimaryAction: (OnboardingCard, @escaping () -> Void) -> Void
@@ -2210,6 +2257,17 @@ public struct OnboardingSheet<CardContent: View, RequiredActionContent: View>: V
     @State private var isFinished = false
     @State private var didSkipOnboardingThisSession = false
     @State private var isPresentingOnboardingStoreSheet = false
+
+    private var presentationEntry: OnboardingPresentationEntry {
+        replayRequest.id == nil ? .initial : .replay
+    }
+
+    private var presentationEventHandler: (@MainActor (OnboardingPresentationEvent) -> Void)? {
+        guard let onPresentationEvent else { return nil }
+        let entry = presentationEntry
+        return { event in onPresentationEvent(entry, event) }
+    }
+
     @ViewBuilder
     private var onboardingPresentationContent: some View {
         OnboardingView(
@@ -2218,6 +2276,9 @@ public struct OnboardingSheet<CardContent: View, RequiredActionContent: View>: V
             isFinished: $isFinished,
             isPresentingStoreSheet: $isPresentingOnboardingStoreSheet,
             onSkipOnboarding: skipOnboarding,
+            onCompleteOnboarding: completeOnboarding,
+            onPresentationEvent: presentationEventHandler,
+            introFooter: introFooter,
             onRequiredAction: onRequiredAction,
             onSkipOptionalAction: onSkipOptionalAction,
             onPrimaryAction: onPrimaryAction,
@@ -2372,7 +2433,18 @@ public struct OnboardingSheet<CardContent: View, RequiredActionContent: View>: V
     }
 
     private func skipOnboarding() {
+        guard isPresented else { return }
         didSkipOnboardingThisSession = true
+        markOnboardingResponded(event: .skipped)
+    }
+
+    private func completeOnboarding() {
+        guard isPresented else { return }
+        markOnboardingResponded(event: .completed)
+    }
+
+    private func markOnboardingResponded(event: OnboardingPresentationEvent) {
+        onPresentationEvent?(presentationEntry, event)
         hasSeenOnboarding = true
         hasRespondedToOnboarding = true
         isPresented = false
@@ -2388,6 +2460,8 @@ public extension View {
         replayRequestID: Binding<UUID?> = .constant(nil),
         onPresentationWillBegin: @escaping () -> Void = {},
         onPresentationDidEnd: @escaping () -> Void = {},
+        onPresentationEvent: (@MainActor (OnboardingPresentationEntry, OnboardingPresentationEvent) -> Void)? = nil,
+        introFooter: (@MainActor () -> AnyView)? = nil,
         onRequiredAction: @escaping (OnboardingCard, @escaping () -> Void) -> Void,
         onSkipOptionalAction: @escaping (OnboardingCard, @escaping () -> Void) -> Void = { _, complete in complete() },
         onPrimaryAction: @escaping (OnboardingCard, @escaping () -> Void) -> Void = { _, complete in complete() },
@@ -2403,6 +2477,8 @@ public extension View {
                 onInitialPresentationResolved: onInitialPresentationResolved,
                 onPresentationWillBegin: onPresentationWillBegin,
                 onPresentationDidEnd: onPresentationDidEnd,
+                onPresentationEvent: onPresentationEvent,
+                introFooter: introFooter,
                 onRequiredAction: onRequiredAction,
                 onSkipOptionalAction: onSkipOptionalAction,
                 onPrimaryAction: onPrimaryAction,
