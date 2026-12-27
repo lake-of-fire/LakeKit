@@ -17,7 +17,10 @@ public enum FileNameSanitizer {
             .joined(separator: "-")
             .trimmingCharacters(in: trimCharacters)
         let fallback = fallback.isEmpty ? "File" : fallback
-        let baseName = sanitized.isEmpty ? fallback : sanitized
+        let hasContent = !sanitized
+            .trimmingCharacters(in: trimCharacters.union(CharacterSet(charactersIn: "-")))
+            .isEmpty
+        let baseName = hasContent ? sanitized : fallback
         var truncated = ""
         var utf8Count = 0
         for character in baseName {
