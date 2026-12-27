@@ -192,7 +192,7 @@ public class StoreViewModel: NSObject, ObservableObject {
     public func productSubscriptionInfo(productID: String, storeHelper: StoreHelper) async -> PrePurchaseSubscriptionInfo? {
         let productIDs = (products + studentProducts).map { $0.id }
         let priceViewModel = PriceViewModel(storeHelper: storeHelper, purchaseState: .constant(.notStarted))
-        let prePurchaseSubInfo = await priceViewModel.getPrePurchaseSubscriptionInfo(productId: highlightedProductID)
+        let prePurchaseSubInfo = await priceViewModel.getPrePurchaseSubscriptionInfo(productId: productID)
         return prePurchaseSubInfo
     }
     
@@ -409,7 +409,15 @@ public class StoreViewModel: NSObject, ObservableObject {
                 guard let self, let session,
                       snapshot == session.accountSessionSnapshot else { return }
                 invalidateExternalSubscription()
-                guard snapshot.identity != .transitioning else { return }
+                guard snapshot.identity != .transitioning else {
+                    if appleEntitlementState == .checking && !appleRefreshPending {
+                        Task { @MainActor [weak self] in
+                            guard let self else { return }
+                            await self.reconcileEntitlements(waitForExternal: false, includeExternal: false)
+                        }
+                    }
+                    return
+                }
                 resumeExternalSubscription()
                 Task { @MainActor [weak self, weak session] in
                     guard let self, let session,
@@ -689,6 +697,7 @@ public class StoreViewModel: NSObject, ObservableObject {
     private func publishEntitlementState(_ state: SubscriptionEntitlementState) {
         if state == .active {
             restorePurchasesError = nil
+            purchaseError = nil
         }
 #if DEBUG
         SubscriptionEntitlementDiagnostics.record("publish generation=\(subscriptionRefreshGeneration) state=\(state)")
@@ -841,9 +850,11 @@ public struct StoreProductVersions: Identifiable {
     }
     
     func selectedProduct(pendingReferralCode: String?) -> StoreProduct {
+#if DEBUG
         if let pendingReferralCode, !pendingReferralCode.isEmpty {
             return referralProduct
         }
+#endif
         return product
     }
 }

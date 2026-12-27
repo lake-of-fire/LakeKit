@@ -443,23 +443,32 @@ public class LoggingViewModel: ObservableObject {
 
 func recentLogsText(from newestFirstLogContents: [String], byteLimit: Int) -> String {
     guard byteLimit > 0 else { return "" }
-    var recentLogData = Data()
+    var decodedSegments = [String]()
+    var remainingByteCount = byteLimit
     for logText in newestFirstLogContents {
-        guard recentLogData.count < byteLimit else { break }
-        let remainingByteCount = byteLimit - recentLogData.count
+        guard remainingByteCount > 0 else { break }
         let logData = Data(logText.utf8)
         if logData.count <= remainingByteCount {
-            recentLogData.append(logData)
+            decodedSegments.append(logText)
+            remainingByteCount -= logData.count
         } else {
-            // Repair the cut in this file before appending it. Repairing the
-            // combined buffer would discard newer, already valid log data to
-            // reach an invalid UTF-8 sequence in the middle.
-            let suffix = logData.suffix(remainingByteCount).drop(while: { ($0 & 0xC0) == 0x80 })
-            recentLogData.append(contentsOf: suffix)
+            // Repair the cut in this file before decoding it. Cap continuation-byte
+            // trimming to at most 3 bytes (the max trailing bytes of a split UTF-8 scalar)
+            // so corrupt bytes never discard valid newer log lines.
+            var suffix = logData.suffix(remainingByteCount)
+            var dropped = 0
+            while dropped < 3, let first = suffix.first, (first & 0xC0) == 0x80 {
+                suffix = suffix.dropFirst()
+                dropped += 1
+            }
+            if !suffix.isEmpty {
+                decodedSegments.append(String(decoding: suffix, as: UTF8.self))
+            }
             break
         }
     }
-    guard !recentLogData.isEmpty, let text = String(data: recentLogData, encoding: .utf8) else { return "" }
+    let text = decodedSegments.joined()
+    guard !text.isEmpty else { return "" }
     return "Logs truncated to the most recent 1 MiB for email.\n\n\(text)"
 }
 

@@ -54,7 +54,7 @@ public struct RoundedTextField: View {
             TextField("", text: $text, prompt: Text(placeholder) .accessibilityLabel(placeholder) .foregroundColor(.secondary))
                 .focused($isTextFieldFocused)
 #if os(iOS)
-                .introspect(.textField, on: .iOS(.v16...)) { textField in
+                .introspect(.textField, on: .iOS(.v15...)) { textField in
                     if let selectAll = selectAll, selectAll.wrappedValue {
                         Task { @MainActor in
                             selectAll.wrappedValue = false
