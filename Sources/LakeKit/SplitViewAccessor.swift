@@ -14,23 +14,28 @@ public struct SplitViewAccessor: NSViewRepresentable {
         _sideCollapsed = sideCollapsed
     }
     
-    public func makeNSView(context: Context) -> some NSView {
+    public func makeNSView(context: Context) -> MyView {
         let view = MyView()
         view.sideCollapsed = _sideCollapsed
         return view
     }
 
-    public func updateNSView(_ nsView: NSViewType, context: Context) {
+    public func updateNSView(_ nsView: MyView, context: Context) {
+        nsView.sideCollapsed = _sideCollapsed
     }
 
-    class MyView: NSView {
+    public class MyView: NSView {
         var sideCollapsed: Binding<Bool>?
 
         weak private var controller: NSSplitViewController?
-        private var observer: Any?
+        private var observer: NSKeyValueObservation?
 
-        override func viewDidMoveToWindow() {
+        public override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
+            observer?.invalidate()
+            observer = nil
+            controller = nil
+            guard window != nil else { return }
             var sview = self.superview
             while sview != nil, !sview!.isKind(of: NSSplitView.self) {
                 sview = sview?.superview
@@ -38,8 +43,10 @@ public struct SplitViewAccessor: NSViewRepresentable {
             guard let sview = sview as? NSSplitView else { return }
             controller = sview.delegate as? NSSplitViewController
             if let sideBar = controller?.splitViewItems.first {
-                observer = sideBar.observe(\.isCollapsed, options: [.new]) { [weak self] _, change in
-                    if let value = change.newValue {
+                observer = sideBar.observe(\.isCollapsed, options: [.initial, .new]) { [weak self] _, change in
+                    guard let value = change.newValue else { return }
+                    DispatchQueue.main.async {
+                        guard self?.sideCollapsed?.wrappedValue != value else { return }
                         self?.sideCollapsed?.wrappedValue = value
                     }
                 }
