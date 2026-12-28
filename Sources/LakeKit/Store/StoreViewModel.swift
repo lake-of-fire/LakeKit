@@ -270,8 +270,8 @@ public class StoreViewModel: NSObject, ObservableObject {
             return false
         }
         purchaseGeneration &+= 1
-        purchaseTask = Task { @MainActor [weak self] in
-            guard let self else { return }
+        // An admitted purchase must outlive the sheet that presented it.
+        purchaseTask = Task { @MainActor [self] in
             defer {
                 if purchaseState == .inProgress { purchaseState = .unknown }
                 purchaseTask = nil

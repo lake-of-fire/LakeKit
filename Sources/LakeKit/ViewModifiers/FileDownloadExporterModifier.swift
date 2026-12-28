@@ -20,7 +20,7 @@ public struct FileDownloadExportRequest: Identifiable, Equatable, Sendable {
     public let url: URL
     public let defaultFilename: String
     public let contentType: UTType
-    
+
     public init(url: URL, defaultFilename: String, contentType: UTType) {
         self.url = url
         self.defaultFilename = defaultFilename
@@ -34,7 +34,7 @@ public struct FileDownloadExporterModifier: ViewModifier {
     private let cancelButtonTitle: LocalizedStringKey
     private let errorTitle: LocalizedStringKey
     private let onCompletion: (() -> Void)?
-    
+
     public init(
         request: Binding<FileDownloadExportRequest?>,
         progressTitle: LocalizedStringKey,
@@ -48,7 +48,7 @@ public struct FileDownloadExporterModifier: ViewModifier {
         self.errorTitle = errorTitle
         self.onCompletion = onCompletion
     }
-    
+
     public func body(content: Content) -> some View {
         content
             .sheet(item: $request) { item in
@@ -92,13 +92,13 @@ private struct FileDownloadExporterSheet: View {
     let cancelButtonTitle: LocalizedStringKey
     let errorTitle: LocalizedStringKey
     let onDismiss: () -> Void
-    
+
     @State private var exporterDocument: TemporaryDownloadedFileDocument?
     @State private var downloadTask: Task<Void, Never>?
     @State private var isFileExporterPresented = false
     @State private var errorMessage: String?
     @State private var didComplete = false
-    
+
     var body: some View {
         VStack(spacing: 16) {
             if let errorMessage {
@@ -138,7 +138,7 @@ private struct FileDownloadExporterSheet: View {
         .onDisappear(perform: cleanupIfNeeded)
         .background(exporterBridge)
     }
-    
+
     @ViewBuilder
     private var exporterBridge: some View {
         if let document = exporterDocument {
@@ -158,7 +158,7 @@ private struct FileDownloadExporterSheet: View {
                 }
         }
     }
-    
+
     private func startDownloadIfNeeded() {
         guard downloadTask == nil, exporterDocument == nil else { return }
         errorMessage = nil
@@ -189,19 +189,19 @@ private struct FileDownloadExporterSheet: View {
             }
         }
     }
-    
+
     private func cancelAndDismiss() {
         downloadTask?.cancel()
         finishAndDismiss()
     }
-    
+
     private func finishAndDismiss() {
         guard !didComplete else { return }
         didComplete = true
         cleanupIfNeeded()
         onDismiss()
     }
-    
+
     private func cleanupIfNeeded() {
         downloadTask?.cancel()
         downloadTask = nil
@@ -212,7 +212,7 @@ private struct FileDownloadExporterSheet: View {
 struct TemporaryDownloadedFileDocument: FileDocument, Sendable {
     static var readableContentTypes: [UTType] { [] }
     static var writableContentTypes: [UTType] { [.data] }
-    
+
     // SwiftUI can retain a copy for writing after it clears isPresented.
     // Keep the download alive until the last document copy is released.
     private final class Directory: Sendable {
@@ -223,20 +223,20 @@ struct TemporaryDownloadedFileDocument: FileDocument, Sendable {
 
     let fileURL: URL
     private let directory: Directory
-    
+
     private init(fileURL: URL, directory: Directory) {
         self.fileURL = fileURL
         self.directory = directory
     }
-    
+
     init(configuration: ReadConfiguration) throws {
         throw FileDownloadExporterError.unsupported
     }
-    
+
     func fileWrapper(configuration: WriteConfiguration) throws -> FileWrapper {
         try withExtendedLifetime(directory) { try FileWrapper(url: fileURL, options: .immediate) }
     }
-    
+
     static func sanitizedFilename(_ rawFilename: String, fallback: String = "download") -> String {
         let trimmed = rawFilename.trimmingCharacters(in: .whitespacesAndNewlines)
         let components = trimmed.split(whereSeparator: { $0 == "/" || $0 == "\\" })
@@ -254,7 +254,7 @@ struct TemporaryDownloadedFileDocument: FileDocument, Sendable {
 
         return extString.isEmpty ? safeStem : "\(safeStem).\(extString)"
     }
-    
+
     static func prepare(
         for request: FileDownloadExportRequest,
         session: URLSession = .shared
