@@ -13,7 +13,13 @@ enum LocationBarProgressHide {
     ) async {
         do {
             try Task.checkCancellation()
-            try await sleep(UInt64(delay * 1_000_000_000))
+            let nanoseconds: UInt64
+            if delay.isFinite && delay > 0 {
+                nanoseconds = UInt64(min(delay * 1_000_000_000, Double(UInt64.max - 1)))
+            } else {
+                nanoseconds = 0
+            }
+            try await sleep(nanoseconds)
             // Also reject a cancellation racing a successful/non-cooperative sleep.
             try Task.checkCancellation()
         } catch {

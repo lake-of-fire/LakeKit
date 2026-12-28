@@ -442,19 +442,21 @@ extension Color {
             _ = string.removeFirst()
         }
         
-        if !string.count.isMultiple(of: 2), let last = string.last {
-            string.append(last)
+        if string.count == 3 {
+            string = string.map { "\($0)\($0)" }.joined()
         }
         
-        if string.count > 8 {
-            string = String(string.prefix(8))
+        guard [2, 4, 6, 8].contains(string.count) else {
+            return nil
         }
         
         let scanner = Scanner(string: string)
         
         var color: UInt64 = 0
         
-        scanner.scanHexInt64(&color)
+        guard scanner.scanHexInt64(&color), scanner.isAtEnd else {
+            return nil
+        }
         
         if string.count == 2 {
             let mask = 0xFF

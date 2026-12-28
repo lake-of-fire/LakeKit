@@ -132,16 +132,58 @@ public final class Logger: @unchecked Sendable /*: ObservableObject*/ {
         configureFileLogger()
     }
     
-    /// Deletes all log files from the log directory.
+    /// Deletes all log files from the log directory while preserving the
+    /// directory and active log file so subsequent writes continue working.
     public func clearLogFiles() {
         do {
             try Self.performFileIO { [self] in
                 let url = try Self.logDirectoryURL()
-                fileLogger?.delete(url)
+                try Self.clearLogFiles(in: url, fileLogger: fileLogger)
                 print("All log files deleted from \(url.path)")
             }
         } catch {
             print("Failed to clear log files: \(error)")
+        }
+    }
+
+    internal static func clearLogFiles(
+        in directoryURL: URL,
+        fileLogger: FileRotationLogger? = nil,
+        defaultLogURL: URL? = nil
+    ) throws {
+        let perform = {
+            let fileManager = FileManager.default
+            if fileManager.fileExists(atPath: directoryURL.path) {
+                let items = try fileManager.contentsOfDirectory(
+                    at: directoryURL,
+                    includingPropertiesForKeys: nil
+                )
+                for item in items {
+                    try fileManager.removeItem(at: item)
+                }
+            } else {
+                try fileManager.createDirectory(
+                    at: directoryURL,
+                    withIntermediateDirectories: true,
+                    attributes: nil
+                )
+            }
+            let targetFileURL = fileLogger?.fileURL
+                ?? defaultLogURL
+                ?? directoryURL.appendingPathComponent("default.log")
+            if !fileManager.fileExists(atPath: targetFileURL.path) {
+                let permission = fileLogger.flatMap { UInt16($0.filePermission, radix: 8) } ?? 0o640
+                fileManager.createFile(
+                    atPath: targetFileURL.path,
+                    contents: nil,
+                    attributes: [.posixPermissions: permission]
+                )
+            }
+        }
+        if let fileLogger {
+            try fileLogger.queue.sync(execute: perform)
+        } else {
+            try perform()
         }
     }
     

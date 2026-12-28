@@ -422,6 +422,7 @@ public class Session: ObservableObject {
         let result: Result<Void, Error> = publishedRequestedSession
             ? .success(())
             : .failure(SessionError.credentialStorageFailed)
+        isPresentingWebAuthentication = false
         completeAuthenticationWaiters(
             with: result,
             requiringCurrentSession: publishedRequestedSession
@@ -435,6 +436,7 @@ public class Session: ObservableObject {
         if !isAuthenticated {
             settleAuthenticationState(preservingCurrentSessionOnTransientRead: true)
         }
+        isPresentingWebAuthentication = false
         completeAuthenticationWaiters(
             with: .failure(error ?? SessionError.notAuthenticatedAsRequired)
         )
@@ -460,6 +462,7 @@ public class Session: ObservableObject {
         } else {
             settleAuthenticationState()
         }
+        isPresentingWebAuthentication = false
         completeAuthenticationWaiters(with: result)
         return removedCredentials
     }
@@ -501,6 +504,9 @@ public class Session: ObservableObject {
     private func cancelAuthenticationWaiter(id: UUID) {
         let continuation = authenticationDecisionWaiters.removeValue(forKey: id)
             ?? authenticationDismissalWaiters.removeValue(forKey: id)
+        if authenticationDecisionWaiters.isEmpty {
+            isPresentingWebAuthentication = false
+        }
         continuation?.resume(throwing: CancellationError())
     }
 
