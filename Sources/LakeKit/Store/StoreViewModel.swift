@@ -86,6 +86,15 @@ public class StoreViewModel: NSObject, ObservableObject {
     private var hadPriorPersistedSubscriptionHint: Bool
     var restoreRetryDelaysNanoseconds: [UInt64] = [300_000_000, 700_000_000]
     var coldLaunchRetryDelaysNanoseconds: [UInt64] = [300_000_000]
+    var verifiedPurchaseGraceInterval: TimeInterval = 30
+    var now: () -> Date = Date.init
+    private struct RecentVerifiedPurchase {
+        let transactionID: UInt64
+        let expirationDate: Date?
+        let graceDeadline: Date
+        let supersededGeneration: UInt64?
+    }
+    private var recentVerifiedPurchase: RecentVerifiedPurchase?
 
     var effectiveAppleEntitlementState: SubscriptionEntitlementState {
         appleRefreshPending && appleEntitlementState != .active ? .checking : appleEntitlementState
@@ -237,6 +246,14 @@ public class StoreViewModel: NSObject, ObservableObject {
 
             switch result {
             case .success(.verified(let transaction)):
+                guard !Task.isCancelled else { return .result(.cancelled) }
+                self.recordVerifiedPurchase(
+                    productID: transaction.productID,
+                    transactionID: transaction.id,
+                    revoked: transaction.revocationDate != nil,
+                    upgraded: transaction.isUpgraded,
+                    expirationDate: transaction.expirationDate
+                )
                 return .verifiedSubscription(transactionID: transaction.id) { await transaction.finish() }
             case .success(.unverified):
                 return .result(.failedVerification)
@@ -319,6 +336,34 @@ public class StoreViewModel: NSObject, ObservableObject {
         return true
     }
 
+    /// Immediately apply a StoreKit-verified subscription transaction returned directly by `purchase()`
+    /// so a brief `Transaction.currentEntitlements` propagation lag cannot leave the user locked out.
+    @discardableResult
+    func recordVerifiedPurchase(
+        productID: String,
+        transactionID: UInt64,
+        revoked: Bool = false,
+        upgraded: Bool = false,
+        expirationDate: Date? = nil
+    ) -> Bool {
+        let currentDate = now()
+        guard subscriptionProductIDs.contains(productID),
+              !revoked,
+              !upgraded,
+              expirationDate.map({ $0 > currentDate }) ?? true else {
+            return false
+        }
+        recentVerifiedPurchase = RecentVerifiedPurchase(
+            transactionID: transactionID,
+            expirationDate: expirationDate,
+            graceDeadline: currentDate.addingTimeInterval(verifiedPurchaseGraceInterval),
+            supersededGeneration: appleRefreshPending ? subscriptionRefreshGeneration : nil
+        )
+        appleEntitlementState = .active
+        publishCombinedEntitlementState()
+        return true
+    }
+
     var hasPendingPurchase: Bool {
         purchaseState == .pending || !pendingPurchaseProductIDs.isEmpty
     }
@@ -382,6 +427,10 @@ public class StoreViewModel: NSObject, ObservableObject {
 #if DEBUG
                 SubscriptionEntitlementDiagnostics.record("monitor dequeue")
 #endif
+                if update.isTerminal, let transactionID = update.transactionID,
+                   self?.recentVerifiedPurchase?.transactionID == transactionID {
+                    self?.recentVerifiedPurchase = nil
+                }
                 if let transactionID = update.transactionID, !update.isTerminal {
                     await self?.reconcileAppleDelivery(transactionID: transactionID)
                 } else {
@@ -410,9 +459,12 @@ public class StoreViewModel: NSObject, ObservableObject {
                 invalidateExternalSubscription()
                 guard snapshot.identity != .transitioning else {
                     if appleEntitlementState == .checking && !appleRefreshPending {
-                        Task { @MainActor [weak self] in
-                            guard let self else { return }
-                            await self.reconcileEntitlements(waitForExternal: false, includeExternal: false)
+                        Task { @MainActor [weak self, weak session] in
+                            guard let self, let session,
+                                  snapshot == session.accountSessionSnapshot,
+                                  appleEntitlementState == .checking,
+                                  !appleRefreshPending else { return }
+                            await reconcileEntitlements(waitForExternal: false, includeExternal: false)
                         }
                     }
                     return
@@ -632,6 +684,23 @@ public class StoreViewModel: NSObject, ObservableObject {
         let productIDs = subscriptionProductIDs
         let recognizedEntitlements = (entitlements ?? []).filter { productIDs.contains($0.productID) }
         verifiedAppleTransactionIDs = Set(recognizedEntitlements.compactMap(\.verifiedTransactionID))
+        if let recent = recentVerifiedPurchase {
+            if recent.supersededGeneration == generation {
+                state = .active
+            } else {
+                let currentDate = now()
+                let matchingSeen = entitlements?.contains { $0.transactionID == recent.transactionID } ?? false
+                if matchingSeen {
+                    recentVerifiedPurchase = nil
+                } else if entitlements != nil,
+                          currentDate < recent.graceDeadline,
+                          recent.expirationDate.map({ $0 > currentDate }) ?? true {
+                    state = .active
+                } else {
+                    recentVerifiedPurchase = nil
+                }
+            }
+        }
         appleEntitlementState = state
         appleRefreshPending = false
         // A confirmed Apple product resolves its own pending purchase. Manabi
@@ -732,6 +801,7 @@ public class StoreViewModel: NSObject, ObservableObject {
     private func synchronizePurchases() async -> String? {
         do {
             try await entitlementClient.sync()
+            recentVerifiedPurchase = nil
             await reconcileEntitlements(waitForExternal: true)
             if entitlementState != .active && entitlementState != .checking && appleEntitlementState == .inactive {
                 for delay in restoreRetryDelaysNanoseconds {

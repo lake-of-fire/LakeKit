@@ -1032,7 +1032,7 @@ struct OnboardingCardsView<CardContent: View, RequiredActionContent: View>: View
             EmptyView()
         } else if isShowingFullScreenIntro {
             introTopChrome
-        } else if #available(iOS 17, macOS 14, *) {
+        } else {
             ZStack(alignment: .leading) {
                 PageNavigator(scrolledID: $scrolledID, cards: cards) { id in
                     selectCard(id)

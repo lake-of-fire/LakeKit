@@ -1380,6 +1380,92 @@ final class SubscriptionEntitlementTests: XCTestCase {
     }
 
     @MainActor
+    func testVerifiedPurchaseGraceWindowSurvivesEmptySnapshotUntilDeadlineOrMatch() async {
+        await withModel { model in
+            let start = Date(timeIntervalSince1970: 1_700_000_000)
+            var currentTime = start
+            model.now = { currentTime }
+            model.verifiedPurchaseGraceInterval = 30
+            XCTAssertTrue(model.recordVerifiedPurchase(
+                productID: Self.monthly,
+                transactionID: 77,
+                expirationDate: start.addingTimeInterval(3600)
+            ))
+            XCTAssertEqual(model.entitlementState, .active)
+
+            // Empty currentEntitlements within the 30s grace window keeps access active.
+            currentTime = start.addingTimeInterval(29)
+            await model.reconcileEntitlements()
+            XCTAssertEqual(model.entitlementState, .active)
+
+            // Once the grace deadline passes, an empty snapshot revokes access.
+            currentTime = start.addingTimeInterval(30)
+            await model.reconcileEntitlements()
+            XCTAssertEqual(model.entitlementState, .inactive)
+
+            // A matching transaction in currentEntitlements clears the grace window immediately.
+            currentTime = start
+            XCTAssertTrue(model.recordVerifiedPurchase(productID: Self.monthly, transactionID: 78))
+            model.entitlementClient.current = { [.verified(productID: Self.monthly, transactionID: 78)] }
+            await model.reconcileEntitlements()
+            XCTAssertEqual(model.entitlementState, .active)
+            model.entitlementClient.current = { [] }
+            await model.reconcileEntitlements()
+            XCTAssertEqual(model.entitlementState, .inactive)
+        }
+    }
+
+    @MainActor
+    func testVerifiedPurchaseGraceClearedByTerminalUpdateAndSync() async {
+        await withModel { model in
+            let start = Date(timeIntervalSince1970: 1_700_000_000)
+            model.now = { start }
+            model.verifiedPurchaseGraceInterval = 30
+
+            // Terminal Transaction.updates clears grace for that transaction ID.
+            let handled = EntitlementTestGate<Void>()
+            var continuation: AsyncStream<SubscriptionEntitlementUpdate>.Continuation!
+            model.entitlementClient.updates = { _ in
+                AsyncStream { continuation = $0 }
+            }
+            model.startMonitoringEntitlements()
+            XCTAssertTrue(model.recordVerifiedPurchase(productID: Self.monthly, transactionID: 88))
+            XCTAssertEqual(model.entitlementState, .active)
+            continuation.yield(.init(
+                finish: { await handled.open(()) },
+                transactionID: 88,
+                isTerminal: true
+            ))
+            await handled.wait()
+            continuation.finish()
+            XCTAssertEqual(model.entitlementState, .inactive)
+
+            // AppStore.sync() clears grace before reconciling.
+            XCTAssertTrue(model.recordVerifiedPurchase(productID: Self.monthly, transactionID: 89))
+            XCTAssertEqual(model.entitlementState, .active)
+            _ = await model.restorePurchases()
+            XCTAssertEqual(model.entitlementState, .inactive)
+        }
+    }
+
+    @MainActor
+    func testVerifiedPurchaseGraceRejectsRevokedUpgradedExpiredOrUnknownProduct() async {
+        await withModel { model in
+            let start = Date(timeIntervalSince1970: 1_700_000_000)
+            model.now = { start }
+            XCTAssertFalse(model.recordVerifiedPurchase(productID: "com.example.unknown", transactionID: 1))
+            XCTAssertFalse(model.recordVerifiedPurchase(productID: Self.monthly, transactionID: 2, revoked: true))
+            XCTAssertFalse(model.recordVerifiedPurchase(productID: Self.monthly, transactionID: 3, upgraded: true))
+            XCTAssertFalse(model.recordVerifiedPurchase(
+                productID: Self.monthly,
+                transactionID: 4,
+                expirationDate: start
+            ))
+            XCTAssertNotEqual(model.entitlementState, .active)
+        }
+    }
+
+    @MainActor
     private func withModel(defaults: UserDefaults? = nil, _ body: @MainActor (StoreViewModel) async -> Void) async {
         let suiteName = "LakeKit.SubscriptionEntitlementTests." + UUID().uuidString
         let isolatedDefaults = defaults ?? UserDefaults(suiteName: suiteName)!
