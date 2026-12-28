@@ -20,10 +20,8 @@ public struct ActivityItem<Data> where Data: RandomAccessCollection, Data.Elemen
 }
 
 public extension URL {
-    /// Uses the serialized URL string to avoid collisions with `Shareable.pathExtension`.
-    var lakePathExtension: String {
-        NSString(string: absoluteString).pathExtension
-    }
+    /// Keep the Reader spelling while using Foundation's path-only semantics.
+    var lakePathExtension: String { pathExtension }
 }
 
 extension String: Shareable {
@@ -45,11 +43,8 @@ extension String: Shareable {
     }
 }
 
+// Foundation's URL.pathExtension already satisfies Shareable.
 extension URL: Shareable {
-    public var pathExtension: String {
-        lakePathExtension
-    }
-
     public var itemProvider: NSItemProvider? {
         .init(contentsOf: self)
     }
