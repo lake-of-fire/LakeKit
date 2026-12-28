@@ -11,6 +11,20 @@ import Translation
 @testable import LakeKit
 
 final class ZIPArchiveTransferFileTests: XCTestCase {
+    func testSharedURLUsesOnlyThePathForItsExtension() throws {
+        for (address, expected) in [
+            ("https://example.org/a%20deck.apkg?file=other.zip#cover.jpg", "apkg"),
+            ("https://example.org/download?file=book.epub", ""),
+            ("file:///tmp/book.epub#chapter.2", "epub"),
+        ] {
+            let url = try XCTUnwrap(URL(string: address))
+            let shareable: any LakeKit.Shareable = url
+            XCTAssertEqual(url.pathExtension, expected)
+            XCTAssertEqual(url.lakePathExtension, expected)
+            XCTAssertEqual(shareable.pathExtension, expected)
+        }
+    }
+
     func testSameTitleTransfersRetainIndependentSnapshots() throws {
         let root = try makeTransferRoot()
         let first = ZIPArchive(title: "Manabi User Data Backup", content: Data("first archive".utf8))
