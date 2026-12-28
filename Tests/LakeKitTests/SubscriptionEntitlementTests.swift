@@ -7,6 +7,26 @@ final class SubscriptionEntitlementTests: XCTestCase {
     private static let monthly = "premium.monthly"
     private static let annual = "premium.annual"
 
+    func testPaywallImpression_RequiresVisibleConfirmedInactiveEntitlementOnce() {
+        var impression = PaywallImpression()
+        XCTAssertFalse(impression.shouldReport(isPresented: true, entitlement: .checking))
+        XCTAssertFalse(impression.shouldReport(isPresented: true, entitlement: .unavailable))
+        XCTAssertFalse(impression.shouldReport(isPresented: true, entitlement: .active))
+        XCTAssertFalse(impression.shouldReport(isPresented: false, entitlement: .inactive))
+        XCTAssertTrue(impression.shouldReport(isPresented: true, entitlement: .inactive))
+        XCTAssertFalse(impression.shouldReport(isPresented: true, entitlement: .checking))
+        XCTAssertFalse(impression.shouldReport(isPresented: true, entitlement: .inactive))
+    }
+
+    func testDeliveredSubscriptionOutcome_UsesVerifiedTrialAndPositiveTransactionPrice() {
+        XCTAssertEqual(SubscriptionPurchaseOutcome.delivered(isFreeTrial: true, price: 10), .trial)
+        XCTAssertEqual(SubscriptionPurchaseOutcome.delivered(isFreeTrial: true, price: nil), .trial)
+        XCTAssertEqual(SubscriptionPurchaseOutcome.delivered(isFreeTrial: false, price: 10), .paid)
+        XCTAssertEqual(SubscriptionPurchaseOutcome.delivered(isFreeTrial: false, price: 0), .verifiedUnknown)
+        XCTAssertEqual(SubscriptionPurchaseOutcome.delivered(isFreeTrial: false, price: -1), .verifiedUnknown)
+        XCTAssertEqual(SubscriptionPurchaseOutcome.delivered(isFreeTrial: false, price: nil), .verifiedUnknown)
+    }
+
     @MainActor
     func testConcurrentPurchaseAttemptsAreRejectedUntilFirstOperationCompletes() async {
         await withModel { model in

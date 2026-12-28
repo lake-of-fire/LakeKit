@@ -5,12 +5,10 @@ import SwiftUtilities
 internal struct OnboardingFreeModeView: View {
     let highlightedProduct: PrePurchaseSubscriptionInfo?
     
-    @Binding var isPresentingSheet: Bool
     @Binding var isPresentingStoreSheet: Bool
+    let onCompleteOnboarding: () -> Void
     
     @AppStorage("hasViewedFreeModeUpsell") private var hasViewedFreeModeUpsell = false
-    @AppStorage("hasSeenOnboarding") var hasSeenOnboarding = false
-    @AppStorage("hasRespondedToOnboarding") var hasRespondedToOnboarding = false
     
     @State private var shouldAnimate = false
     
@@ -105,9 +103,7 @@ internal struct OnboardingFreeModeView: View {
         .safeAreaInset(edge: .bottom, spacing: 0) {
             VStack {
                 OnboardingPrimaryButton(title: hasViewedFreeModeUpsell ? "Continue Without Trying Discounts" : "Skip Discounts", systemImage: nil, controlSize: .regular) {
-                    hasSeenOnboarding = true
-                    hasRespondedToOnboarding = true
-                    isPresentingSheet = false
+                    onCompleteOnboarding()
                 }
                 .buttonStyle(.bordered)
                 .tint(.secondary)
@@ -139,8 +135,8 @@ struct OnboardingFreeModeView_Previews: PreviewProvider {
     static var previews: some View {
         OnboardingFreeModeView(
             highlightedProduct: nil,
-            isPresentingSheet: .constant(false),
-            isPresentingStoreSheet: .constant(false)
+            isPresentingStoreSheet: .constant(false),
+            onCompleteOnboarding: {}
         )
     }
 }

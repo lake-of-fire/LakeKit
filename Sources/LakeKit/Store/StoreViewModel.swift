@@ -21,8 +21,25 @@ public class AdsViewModel: NSObject, ObservableObject {
     @Published public var showAds = true
 }
 
+public enum SubscriptionPurchaseOutcome: Equatable, Sendable {
+    case trial
+    case paid
+    case verifiedUnknown
+    case pending
+    case cancelled
+    case failed
+
+    static func delivered(isFreeTrial: Bool, price: Decimal?) -> Self {
+        if isFreeTrial { return .trial }
+        if let price, price > 0 { return .paid }
+        return .verifiedUnknown
+    }
+}
+
 @MainActor
 public class StoreViewModel: NSObject, ObservableObject {
+    public typealias SubscriptionPurchaseCompletion = @MainActor (SubscriptionPurchaseOutcome) -> Void
+
     /// Validates and reserves  a referral code asynchronously.
     let reserveReferralCodeForPurchase: (String, UUID) async throws -> Void
     /// For server overrides, other apps, etc.
@@ -33,6 +50,8 @@ public class StoreViewModel: NSObject, ObservableObject {
     @Published public private(set) var isRestoringPurchases = false
     
     let satisfyingPrerequisite: () async -> Bool
+    let onPaywallPresented: (@MainActor () -> Void)?
+    private let onSubscriptionPurchaseStarted: (@MainActor () -> SubscriptionPurchaseCompletion?)?
     
     let highlightedProductID: String
     @Published public var products: [StoreProductVersions]
@@ -55,7 +74,7 @@ public class StoreViewModel: NSObject, ObservableObject {
     @Published public var faq = OrderedDictionary<String, String>()
     
     @Published public var purchaseState: PurchaseState = .unknown
-    @Published var purchaseError: String?
+    @Published public var purchaseError: String?
     @Published private var pendingPurchaseProductIDs: Set<String> = []
     private var purchaseGeneration: UInt64 = 0
     
@@ -75,13 +94,13 @@ public class StoreViewModel: NSObject, ObservableObject {
     private var restorePurchasesTask: Task<String?, Never>?
     private(set) var purchaseTask: Task<Void, Never>?
     private var externalAccountObservation: AnyCancellable?
-    private(set) var externalEntitlementState: SubscriptionEntitlementState = .inactive
+    public private(set) var externalEntitlementState: SubscriptionEntitlementState = .inactive
     private var subscriptionRefreshGeneration: UInt64 = 0
     private var externalSubscriptionGeneration: UInt64 = 0
     private(set) var appleRefreshPending = false
     private(set) var externalRefreshPending = false
     private var reconciliationWaiters: [UUID: CheckedContinuation<Void, Never>] = [:]
-    private(set) var appleEntitlementState: SubscriptionEntitlementState = .checking
+    public private(set) var appleEntitlementState: SubscriptionEntitlementState = .checking
     private var externalSubscriptionEnabled = true
     private var hadPriorPersistedSubscriptionHint: Bool
     var restoreRetryDelaysNanoseconds: [UInt64] = [300_000_000, 700_000_000]
@@ -96,11 +115,11 @@ public class StoreViewModel: NSObject, ObservableObject {
     }
     private var recentVerifiedPurchase: RecentVerifiedPurchase?
 
-    var effectiveAppleEntitlementState: SubscriptionEntitlementState {
+    public var effectiveAppleEntitlementState: SubscriptionEntitlementState {
         appleRefreshPending && appleEntitlementState != .active ? .checking : appleEntitlementState
     }
 
-    var effectiveExternalEntitlementState: SubscriptionEntitlementState {
+    public var effectiveExternalEntitlementState: SubscriptionEntitlementState {
         externalRefreshPending && externalEntitlementState != .active ? .checking : externalEntitlementState
     }
     private let additionalSubscriptionProductIDs: Set<String>
@@ -148,9 +167,13 @@ public class StoreViewModel: NSObject, ObservableObject {
         isSubscribedFromElsewhereCallback: ((StoreViewModel) async throws -> Bool)? = nil,
         reserveReferralCodeForPurchase: @escaping (String, UUID) async throws -> Void = { _, _ in },
         additionalSubscriptionProductIDs: Set<String> = [],
-        subscriptionDefaults: UserDefaults = .standard
+        subscriptionDefaults: UserDefaults = .standard,
+        onPaywallPresented: (@MainActor () -> Void)? = nil,
+        onSubscriptionPurchaseStarted: (@MainActor () -> SubscriptionPurchaseCompletion?)? = nil
     ) {
         self.satisfyingPrerequisite = satisfyingPrerequisite
+        self.onPaywallPresented = onPaywallPresented
+        self.onSubscriptionPurchaseStarted = onSubscriptionPurchaseStarted
         self.products = products
         self.studentProducts = studentProducts
         self.highlightedProductID = highlightedProductID
@@ -213,7 +236,10 @@ public class StoreViewModel: NSObject, ObservableObject {
             else { return }
         }
         guard storeProduct.id == storeKitProduct.id, storeProduct.filterPurchase(storeProduct) else { return }
-        performPurchase(productID: storeKitProduct.id) {
+        performPurchase(
+            productID: storeKitProduct.id,
+            reportSubscriptionStarted: isSubscription
+        ) {
             let options: Set<Product.PurchaseOption> = [.appAccountToken(Self.getOrCreateAppAccountToken())]
             guard isSubscription else {
                 // StoreHelper still handles consumable delivery and its Keychain inventory.
@@ -254,7 +280,10 @@ public class StoreViewModel: NSObject, ObservableObject {
                     upgraded: transaction.isUpgraded,
                     expirationDate: transaction.expirationDate
                 )
-                return .verifiedSubscription(transactionID: transaction.id) { await transaction.finish() }
+                let deliveredOutcome = Self.deliveredSubscriptionOutcome(for: transaction)
+                return .verifiedSubscription(transactionID: transaction.id, outcome: deliveredOutcome) {
+                    await transaction.finish()
+                }
             case .success(.unverified):
                 return .result(.failedVerification)
             case .pending:
@@ -267,17 +296,33 @@ public class StoreViewModel: NSObject, ObservableObject {
         }
     }
 
+    private static func deliveredSubscriptionOutcome(for transaction: StoreKit.Transaction) -> SubscriptionPurchaseOutcome {
+        let isFreeTrial: Bool
+        if #available(iOS 17.2, macOS 14.2, *) {
+            isFreeTrial = transaction.offer?.paymentMode == .freeTrial
+        } else {
+            isFreeTrial = transaction.offerPaymentModeStringRepresentation == "FREE_TRIAL"
+        }
+        return .delivered(isFreeTrial: isFreeTrial, price: transaction.price)
+    }
+
     enum PurchaseOutcome {
-        case verifiedSubscription(transactionID: UInt64, finish: @MainActor () async -> Void)
+        case verifiedSubscription(
+            transactionID: UInt64,
+            outcome: SubscriptionPurchaseOutcome? = nil,
+            finish: @MainActor () async -> Void
+        )
         case result(PurchaseState)
     }
 
     /// Admit one purchase operation at a time, including taps whose async
     /// prerequisite checks complete while an earlier purchase is still active.
+    /// Snapshots `onSubscriptionPurchaseStarted` synchronously before launching the task.
     @discardableResult
     @MainActor
     func performPurchase(
         productID: String? = nil,
+        reportSubscriptionStarted: Bool = false,
         _ operation: @escaping @MainActor () async throws -> PurchaseOutcome
     ) -> Bool {
         guard purchaseTask == nil, purchaseState != .inProgress else { return false }
@@ -287,6 +332,7 @@ public class StoreViewModel: NSObject, ObservableObject {
             return false
         }
         purchaseGeneration &+= 1
+        let report = reportSubscriptionStarted ? onSubscriptionPurchaseStarted?() : nil
         purchaseTask = Task { @MainActor [weak self] in
             guard let self else { return }
             defer {
@@ -305,35 +351,51 @@ public class StoreViewModel: NSObject, ObservableObject {
                     let message = error.localizedDescription.trimmingCharacters(in: .whitespacesAndNewlines)
                     recordPurchaseOutcomeError(for: .failed)
                     if !message.isEmpty { purchaseError = message }
+                    report?(.failed)
                     await reconcileEntitlements(waitForExternal: false)
                     return
                 }
             }
             guard !Task.isCancelled else { return }
             switch outcome {
-            case .verifiedSubscription(let transactionID, let finish):
+            case .verifiedSubscription(let transactionID, let deliveredOutcome, let finish):
                 // Deliver only after a fresh Apple snapshot confirms this transaction.
                 await reconcileAppleDelivery(transactionID: transactionID)
                 guard !Task.isCancelled else { return }
                 guard hasDeliveredAppleTransaction(transactionID) else {
                     purchaseState = .failedVerification
                     recordPurchaseOutcomeError(for: .failedVerification)
+                    report?(.failed)
                     return
                 }
                 purchaseState = .purchased
                 await finish()
+                report?(deliveredOutcome ?? .verifiedUnknown)
             case .result(let state):
                 if state == .pending, let productID {
                     pendingPurchaseProductIDs.insert(productID)
                 }
                 purchaseState = state
                 recordPurchaseOutcomeError(for: state)
+                if let mapped = Self.subscriptionOutcome(for: state) {
+                    report?(mapped)
+                }
                 await reconcileEntitlements(waitForExternal: false)
             }
         }
         purchaseError = nil
         purchaseState = .inProgress
         return true
+    }
+
+    private static func subscriptionOutcome(for state: PurchaseState) -> SubscriptionPurchaseOutcome? {
+        switch state {
+        case .pending: return .pending
+        case .cancelled: return .cancelled
+        case .failed, .failedVerification, .userCannotMakePayments, .unknown: return .failed
+        case .purchased: return .verifiedUnknown
+        case .notStarted, .inProgress, .notPurchased: return nil
+        }
     }
 
     /// Immediately apply a StoreKit-verified subscription transaction returned directly by `purchase()`

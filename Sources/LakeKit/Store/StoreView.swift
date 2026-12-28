@@ -471,6 +471,17 @@ struct FreeTierDisclosureGroup<Content: View>: View {
     }
 }
 
+/// A pending entitlement can resolve to a subscriber and dismiss the sheet.
+struct PaywallImpression {
+    private var reported = false
+
+    mutating func shouldReport(isPresented: Bool, entitlement: SubscriptionEntitlementState) -> Bool {
+        guard isPresented, entitlement == .inactive, !reported else { return false }
+        reported = true
+        return true
+    }
+}
+
 public struct StoreView: View {
     @Binding public var isPresented: Bool
     @ObservedObject public var storeViewModel: StoreViewModel
@@ -490,6 +501,7 @@ public struct StoreView: View {
     @State private var isStudentDiscountExpanded = false
     @State private var purchaseOptionsMaxHeight: CGFloat = 0
     @State private var isRetryingProducts = false
+    @State private var impression = PaywallImpression()
     
     public var productGridColumns: [GridItem] {
 #if os(iOS)
@@ -930,7 +942,11 @@ public struct StoreView: View {
         .onReceive(storeHelper.$products.dropFirst()) { _ in
             isRetryingProducts = false
         }
+        .onChange(of: storeViewModel.entitlementState) { _ in
+            reportPaywallIfEligible()
+        }
         .onAppear {
+            reportPaywallIfEligible()
             if !storeViewModel.isRestoringPurchases {
                 storeViewModel.restorePurchasesError = nil
             }
@@ -965,6 +981,12 @@ public struct StoreView: View {
     //        return .infinity
     //    }
     
+    private func reportPaywallIfEligible() {
+        if impression.shouldReport(isPresented: isPresented, entitlement: storeViewModel.entitlementState) {
+            storeViewModel.onPaywallPresented?()
+        }
+    }
+
     public init(isPresented: Binding<Bool>, storeViewModel: StoreViewModel) {
         _isPresented = isPresented
         self.storeViewModel = storeViewModel
