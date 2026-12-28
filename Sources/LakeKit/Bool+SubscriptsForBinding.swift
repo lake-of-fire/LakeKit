@@ -7,7 +7,7 @@ public extension Bool {
             return negated ? !self : self
         }
         set {
-            self = !newValue
+            self = negated ? !newValue : newValue
         }
     }
     

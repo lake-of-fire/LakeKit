@@ -81,7 +81,7 @@ public struct LocationBar: View {
                     "",
                     text: $locationText,
                     selection: Binding<TextSelection?>(
-                        get: { selection as! TextSelection? },
+                        get: { selection as? TextSelection },
                         set: { selection = $0 }
                     ),
                     prompt: textFieldPrompt
