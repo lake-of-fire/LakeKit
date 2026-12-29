@@ -1486,6 +1486,229 @@ final class SubscriptionEntitlementTests: XCTestCase {
     }
 
     @MainActor
+    func testRestoreSurfacesFriendlyMessageOnUserCancelledSync() async {
+        await withModel { model in
+            model.entitlementClient.sync = { throw StoreKitError.userCancelled }
+
+            let error = await model.restorePurchases()
+
+            XCTAssertEqual(error, "Restore was cancelled. Please try again to restore your purchases.")
+            XCTAssertEqual(model.restorePurchasesError, error)
+            XCTAssertFalse(model.isRestoringPurchases)
+        }
+    }
+
+    @MainActor
+    func testRestoreWhenAppleInactiveOnlyFinishesTerminalUnfinishedTransactions() async {
+        await withModel { model in
+            var allSweepCount = 0
+            var terminalSweptProductIDs: Set<String> = []
+            model.entitlementClient.current = { [] }
+            model.entitlementClient.finishUnfinished = { ids, shouldFinish in
+                if shouldFinish(10, false) { allSweepCount += 1 }
+                if shouldFinish(20, true) { terminalSweptProductIDs = ids }
+            }
+
+            let inactiveError = await model.restorePurchases()
+
+            XCTAssertNotNil(inactiveError)
+            XCTAssertEqual(model.appleEntitlementState, .inactive)
+            XCTAssertEqual(allSweepCount, 0, "Restore must not finish active unfinished transactions when Apple entitlement is inactive")
+            XCTAssertEqual(terminalSweptProductIDs, [Self.monthly, Self.annual])
+
+            // When Apple entitlement is unavailable, neither sweep should run.
+            terminalSweptProductIDs = []
+            model.entitlementClient.current = { [.unverified(productID: Self.monthly)] }
+
+            let unavailableError = await model.restorePurchases()
+
+            XCTAssertNotNil(unavailableError)
+            XCTAssertEqual(model.appleEntitlementState, .unavailable)
+            XCTAssertEqual(allSweepCount, 0)
+            XCTAssertTrue(terminalSweptProductIDs.isEmpty)
+        }
+    }
+
+    @MainActor
+    func testRestoreCatchFallbackGuardsUnfinishedAppleTransactionSweepByAppleState() async {
+        // Case 1: External entitlement confirms access while Apple read is still pending (.checking).
+        await withModel { model in
+            let appleStarted = EntitlementTestGate<Void>()
+            let releaseApple = EntitlementTestGate<[SubscriptionEntitlement]>()
+            var allSweepCount = 0
+            var terminalSweepCount = 0
+            model.entitlementClient.sync = { throw StoreKitError.userCancelled }
+            model.entitlementClient.current = {
+                appleStarted.open(())
+                return await releaseApple.wait()
+            }
+            model.entitlementClient.finishUnfinished = { _, shouldFinish in
+                if shouldFinish(10, false) { allSweepCount += 1 }
+                if shouldFinish(20, true) { terminalSweepCount += 1 }
+            }
+            model.isSubscribedFromElsewhereCallback = { _ in true }
+
+            let error = await model.restorePurchases()
+            await appleStarted.wait()
+            let pendingAppleWorker = model.subscriptionRefreshTask
+
+            XCTAssertNil(error)
+            XCTAssertTrue(model.isSubscribed)
+            XCTAssertEqual(model.appleEntitlementState, .checking)
+            XCTAssertEqual(allSweepCount, 0)
+            XCTAssertEqual(terminalSweepCount, 0)
+
+            releaseApple.open([])
+            await pendingAppleWorker?.value
+        }
+
+        // Case 2: External entitlement confirms access while Apple read fails (.unavailable).
+        await withModel { model in
+            let appleFailed = EntitlementTestGate<Void>()
+            var allSweepCount = 0
+            var terminalSweepCount = 0
+            model.entitlementClient.sync = { throw StoreKitError.userCancelled }
+            model.entitlementClient.current = {
+                appleFailed.open(())
+                throw FixtureError.offline
+            }
+            model.entitlementClient.finishUnfinished = { _, shouldFinish in
+                if shouldFinish(10, false) { allSweepCount += 1 }
+                if shouldFinish(20, true) { terminalSweepCount += 1 }
+            }
+            model.isSubscribedFromElsewhereCallback = { _ in
+                await appleFailed.wait()
+                return true
+            }
+
+            let error = await model.restorePurchases()
+
+            XCTAssertNil(error)
+            XCTAssertTrue(model.isSubscribed)
+            XCTAssertEqual(model.appleEntitlementState, .unavailable)
+            XCTAssertEqual(allSweepCount, 0)
+            XCTAssertEqual(terminalSweepCount, 0)
+        }
+
+        // Case 3: External entitlement confirms access after Apple explicitly resolves .inactive.
+        await withModel { model in
+            let appleCompleted = EntitlementTestGate<Void>()
+            var allSweepCount = 0
+            var terminalSweepCount = 0
+            model.entitlementClient.sync = { throw StoreKitError.userCancelled }
+            model.entitlementClient.current = {
+                appleCompleted.open(())
+                return []
+            }
+            model.entitlementClient.finishUnfinished = { _, shouldFinish in
+                if shouldFinish(10, false) { allSweepCount += 1 }
+                if shouldFinish(20, true) { terminalSweepCount += 1 }
+            }
+            model.isSubscribedFromElsewhereCallback = { _ in
+                await appleCompleted.wait()
+                return true
+            }
+
+            let error = await model.restorePurchases()
+
+            XCTAssertNil(error)
+            XCTAssertTrue(model.isSubscribed)
+            XCTAssertEqual(model.appleEntitlementState, .inactive)
+            XCTAssertEqual(allSweepCount, 0)
+            XCTAssertEqual(terminalSweepCount, 1)
+        }
+    }
+
+    @MainActor
+    func testAccountTransitionSettlingSynchronouslyDoesNotDuplicateAppleReconcile() async {
+        await withModel { model in
+            let session = Session.ephemeralForTesting()
+            var appleReads = 0
+            var externalReads = 0
+            let externalDone = EntitlementTestGate<Void>()
+            model.entitlementClient.current = {
+                appleReads += 1
+                return []
+            }
+            model.isSubscribedFromElsewhereCallback = { _ in
+                externalReads += 1
+                externalDone.open(())
+                return false
+            }
+
+            model.observeExternalSubscriptionAccount(session)
+            session.authenticated(authToken: "token", userID: 42)
+            await externalDone.wait()
+            await model.subscriptionRefreshTask?.value
+            await model.externalSubscriptionTask?.value
+
+            XCTAssertEqual(appleReads, 1)
+            XCTAssertEqual(externalReads, 1)
+        }
+    }
+
+    @MainActor
+    func testMonitorDoesNotFinishTransactionWhenAppleUnavailableOrModelDeallocated() async {
+        await withModel { model in
+            let (stream, continuation) = AsyncStream.makeStream(of: SubscriptionEntitlementUpdate.self)
+            defer { continuation.finish() }
+
+            var shouldFail = true
+            let failedRead = EntitlementTestGate<Void>()
+            model.entitlementClient.current = {
+                if shouldFail {
+                    failedRead.open(())
+                    throw FixtureError.offline
+                }
+                return [.verified(productID: Self.monthly, transactionID: 20)]
+            }
+            model.entitlementClient.updates = { _ in stream }
+            model.startMonitoringEntitlements()
+
+            let failedUpdateFinished = TestFlag()
+            continuation.yield(.init(finish: { await failedUpdateFinished.set() }, transactionID: 10))
+            await failedRead.wait()
+
+            shouldFail = false
+            let recoveredFinished = EntitlementTestGate<SubscriptionEntitlementState>()
+            continuation.yield(.init(
+                finish: { await recoveredFinished.open(model.entitlementState) },
+                transactionID: 20
+            ))
+            let stateAfterRecovery = await recoveredFinished.wait()
+
+            XCTAssertFalse(failedUpdateFinished.value)
+            XCTAssertEqual(stateAfterRecovery, .active)
+        }
+
+        // Verify deallocated model never calls update.finish on subsequent updates.
+        let (stream, continuation) = AsyncStream.makeStream(of: SubscriptionEntitlementUpdate.self)
+        let suite = "LakeKit.MonitorDeallocTests." + UUID().uuidString
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        do {
+            let ephemeral = StoreViewModel(
+                products: [], studentProducts: [], highlightedProductID: Self.monthly,
+                headline: "Premium", subheadline: "", productGroupHeading: "", productGroupSubtitle: nil,
+                awardTitle: nil, awardImage: nil, awardTestimonial: "", awardLink: nil, benefits: [],
+                termsOfService: URL(string: "https://example.com/terms")!,
+                privacyPolicy: URL(string: "https://example.com/privacy")!, faq: [:],
+                additionalSubscriptionProductIDs: [Self.monthly],
+                subscriptionDefaults: defaults
+            )
+            ephemeral.entitlementClient = .init(current: { [] }, sync: {}, updates: { _ in stream })
+            ephemeral.startMonitoringEntitlements()
+        }
+
+        let finishedAfterDealloc = TestFlag()
+        continuation.yield(.init(finish: { await finishedAfterDealloc.set() }))
+        continuation.finish()
+        await Task.yield()
+        XCTAssertFalse(finishedAfterDealloc.value)
+    }
+
+    @MainActor
     private func withModel(defaults: UserDefaults? = nil, _ body: @MainActor (StoreViewModel) async -> Void) async {
         let suiteName = "LakeKit.SubscriptionEntitlementTests." + UUID().uuidString
         let isolatedDefaults = defaults ?? UserDefaults(suiteName: suiteName)!
@@ -1527,6 +1750,15 @@ private enum FixtureError: LocalizedError {
 }
 
 /// One-shot rendezvous: event order is controlled by continuations, never scheduler delays.
+@MainActor
+private final class TestFlag {
+    var value = false
+
+    func set() {
+        value = true
+    }
+}
+
 @MainActor
 private final class EntitlementTestGate<Value: Sendable> {
     private var value: Value?
