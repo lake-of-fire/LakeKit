@@ -94,13 +94,13 @@ public class StoreViewModel: NSObject, ObservableObject {
     private var restorePurchasesTask: Task<String?, Never>?
     private(set) var purchaseTask: Task<Void, Never>?
     private var externalAccountObservation: AnyCancellable?
-    public private(set) var externalEntitlementState: SubscriptionEntitlementState = .inactive
+    @Published public private(set) var externalEntitlementState: SubscriptionEntitlementState = .inactive
     private var subscriptionRefreshGeneration: UInt64 = 0
     private var externalSubscriptionGeneration: UInt64 = 0
-    private(set) var appleRefreshPending = false
-    private(set) var externalRefreshPending = false
+    @Published private(set) var appleRefreshPending = false
+    @Published private(set) var externalRefreshPending = false
     private var reconciliationWaiters: [UUID: CheckedContinuation<Void, Never>] = [:]
-    public private(set) var appleEntitlementState: SubscriptionEntitlementState = .checking
+    @Published public private(set) var appleEntitlementState: SubscriptionEntitlementState = .checking
     private var externalSubscriptionEnabled = true
     private var hadPriorPersistedSubscriptionHint: Bool
     var restoreRetryDelaysNanoseconds: [UInt64] = [300_000_000, 700_000_000]
