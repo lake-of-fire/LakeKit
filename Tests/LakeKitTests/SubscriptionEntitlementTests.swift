@@ -1709,6 +1709,223 @@ final class SubscriptionEntitlementTests: XCTestCase {
     }
 
     @MainActor
+    func testRecordVerifiedPurchaseIgnoresStaleInFlightReadAndUnverifiedOtherTransaction() async {
+        await withModel { model in
+            let currentTime = Date(timeIntervalSince1970: 1_000_000)
+            model.now = { currentTime }
+            model.verifiedPurchaseGraceInterval = 30
+
+            let staleStarted = EntitlementTestGate<Void>()
+            let releaseStale = EntitlementTestGate<[SubscriptionEntitlement]>()
+            var useStaleGate = true
+            var snapshot: [SubscriptionEntitlement] = []
+            model.entitlementClient.current = {
+                if useStaleGate {
+                    useStaleGate = false
+                    staleStarted.open(())
+                    return await releaseStale.wait()
+                }
+                return snapshot
+            }
+
+            let reconcileTask = Task { @MainActor in await model.reconcileEntitlements() }
+            await staleStarted.wait()
+            XCTAssertTrue(model.appleRefreshPending)
+
+            XCTAssertTrue(model.recordVerifiedPurchase(
+                productID: Self.annual,
+                transactionID: 10,
+                expirationDate: currentTime.addingTimeInterval(3600)
+            ))
+            // A pre-purchase snapshot reporting revocation must not clear the newly recorded verified purchase.
+            releaseStale.open([.verified(productID: Self.annual, revoked: true, transactionID: 10)])
+            await reconcileTask.value
+            XCTAssertEqual(model.entitlementState, .active)
+            XCTAssertFalse(model.appleRefreshPending)
+
+            // The same SKU can have more than one transaction.
+            snapshot = [.unverified(productID: Self.annual, transactionID: 20)]
+            await model.reconcileEntitlements()
+            XCTAssertEqual(model.entitlementState, .active)
+
+            snapshot = [.unverified(productID: Self.annual, transactionID: 10)]
+            await model.reconcileEntitlements()
+            XCTAssertEqual(model.entitlementState, .unavailable)
+        }
+    }
+
+    @MainActor
+    func testMonitorTerminalUpdateClearsOnlyMatchingRecentVerifiedPurchaseGrace() async {
+        await withModel { model in
+            var continuation: AsyncStream<SubscriptionEntitlementUpdate>.Continuation!
+            let stream = AsyncStream<SubscriptionEntitlementUpdate> { continuation = $0 }
+            defer { continuation.finish() }
+
+            let currentTime = Date(timeIntervalSince1970: 2_000_000)
+            model.now = { currentTime }
+            model.entitlementClient.current = { [] }
+            model.entitlementClient.updates = { _ in stream }
+            model.startMonitoringEntitlements()
+
+            XCTAssertTrue(model.recordVerifiedPurchase(
+                productID: Self.annual,
+                transactionID: 10,
+                expirationDate: currentTime.addingTimeInterval(3600)
+            ))
+            XCTAssertTrue(model.isSubscribed)
+
+            let otherTransactionFinished = EntitlementTestGate<SubscriptionEntitlementState>()
+            continuation.yield(.init(
+                finish: { await otherTransactionFinished.open(model.entitlementState) },
+                transactionID: 20,
+                isTerminal: true
+            ))
+            let stateAfterOtherTransaction = await otherTransactionFinished.wait()
+            XCTAssertEqual(stateAfterOtherTransaction, .active)
+
+            // A failing AppStore.sync() preserves recentVerifiedPurchase grace.
+            model.entitlementClient.sync = { throw FixtureError.offline }
+            let syncError = await model.restorePurchases()
+            XCTAssertEqual(syncError, FixtureError.offline.localizedDescription)
+            await model.reconcileEntitlements()
+            XCTAssertEqual(model.entitlementState, .active)
+            XCTAssertTrue(model.isSubscribed)
+            model.entitlementClient.sync = {}
+
+            let finishedState = EntitlementTestGate<SubscriptionEntitlementState>()
+            continuation.yield(.init(
+                finish: { await finishedState.open(model.entitlementState) },
+                transactionID: 10,
+                isTerminal: true
+            ))
+
+            let state = await finishedState.wait()
+            XCTAssertEqual(state, .inactive)
+            XCTAssertFalse(model.isSubscribed)
+        }
+    }
+
+    @MainActor
+    func testPerformPurchaseCompletesWhileExternalEntitlementCheckHangs() async {
+        await withModel { model in
+            let externalStarted = EntitlementTestGate<Void>()
+            let externalStartedFlag = TestFlag()
+            let releaseExternal = EntitlementTestGate<Bool>()
+            model.isSubscribedFromElsewhereCallback = { _ in
+                if !externalStartedFlag.value {
+                    externalStartedFlag.set()
+                    externalStarted.open(())
+                }
+                return await releaseExternal.wait()
+            }
+
+            let firstAccepted = model.performPurchase(productID: Self.monthly) {
+                // Leave purchaseState as .inProgress to confirm immediate reset before reconciliation.
+                .result(.inProgress)
+            }
+            let firstTask = model.purchaseTask
+            await externalStarted.wait()
+            await firstTask?.value
+
+            XCTAssertTrue(firstAccepted)
+            XCTAssertNil(model.purchaseTask)
+            XCTAssertEqual(model.purchaseState, .unknown)
+            XCTAssertTrue(model.externalRefreshPending)
+
+            let obsoleteExternalTask = model.externalSubscriptionTask
+            var switched = false
+            let switchAccepted = model.performPurchase(productID: Self.annual) {
+                switched = true
+                return .result(.cancelled)
+            }
+            await model.purchaseTask?.value
+
+            XCTAssertTrue(switchAccepted)
+            XCTAssertTrue(switched)
+            XCTAssertNil(model.purchaseTask)
+            XCTAssertEqual(model.purchaseState, .cancelled)
+
+            releaseExternal.open(false)
+            await obsoleteExternalTask?.value
+            await model.externalSubscriptionTask?.value
+        }
+    }
+
+    @MainActor
+    func testPurchaseErrorIsRecordedAndClearedOnRetryOrActiveEntitlement() async {
+        await withModel { model in
+            model.recordPurchaseOutcomeError(for: .failedVerification)
+            XCTAssertNotNil(model.purchaseError)
+
+            model.recordPurchaseOutcomeError(for: .userCannotMakePayments)
+            XCTAssertNotNil(model.purchaseError)
+
+            XCTAssertTrue(model.performPurchase(productID: Self.annual) {
+                throw StoreKitError.userCancelled
+            })
+            await model.purchaseTask?.value
+            XCTAssertEqual(model.purchaseState, .cancelled)
+            XCTAssertNil(model.purchaseError)
+
+            XCTAssertTrue(model.performPurchase(productID: Self.annual) {
+                throw FixtureError.offline
+            })
+            await model.purchaseTask?.value
+            XCTAssertEqual(model.purchaseState, .failed)
+            XCTAssertEqual(model.purchaseError, FixtureError.offline.localizedDescription)
+
+            // Starting a new purchase clears the previous error.
+            let accepted = model.performPurchase(productID: Self.annual) {
+                XCTAssertNil(model.purchaseError)
+                throw FixtureError.offline
+            }
+            XCTAssertTrue(accepted)
+            await model.purchaseTask?.value
+            XCTAssertNotNil(model.purchaseError)
+
+            // Becoming active clears any lingering purchase error.
+            model.entitlementClient.current = { [.verified(productID: Self.annual)] }
+            await model.reconcileEntitlements()
+            XCTAssertEqual(model.entitlementState, .active)
+            XCTAssertNil(model.purchaseError)
+        }
+    }
+
+    @MainActor
+    func testVerifiedPurchaseGraceCompletesDeliveryWithoutFailedVerificationErrorWhenCurrentEntitlementsLags() async {
+        await withModel { model in
+            let start = Date(timeIntervalSince1970: 1_700_000_000)
+            model.now = { start }
+            model.verifiedPurchaseGraceInterval = 30
+            model.deliveryRetryDelaysNanoseconds = [0]
+            var reads = 0
+            model.entitlementClient.current = {
+                reads += 1
+                return []
+            }
+            var finishes = 0
+            let admitted = model.performPurchase(productID: Self.monthly) {
+                XCTAssertTrue(model.recordVerifiedPurchase(
+                    productID: Self.monthly,
+                    transactionID: 10,
+                    expirationDate: start.addingTimeInterval(3600)
+                ))
+                return .verifiedSubscription(transactionID: 10) {
+                    finishes += 1
+                }
+            }
+            XCTAssertTrue(admitted)
+            await model.purchaseTask?.value
+
+            XCTAssertEqual(reads, 2)
+            XCTAssertEqual(model.purchaseState, .purchased)
+            XCTAssertNil(model.purchaseError)
+            XCTAssertTrue(model.isSubscribed)
+            XCTAssertEqual(finishes, 1)
+        }
+    }
+
+    @MainActor
     private func withModel(defaults: UserDefaults? = nil, _ body: @MainActor (StoreViewModel) async -> Void) async {
         let suiteName = "LakeKit.SubscriptionEntitlementTests." + UUID().uuidString
         let isolatedDefaults = defaults ?? UserDefaults(suiteName: suiteName)!

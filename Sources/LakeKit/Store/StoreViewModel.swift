@@ -362,12 +362,13 @@ public class StoreViewModel: NSObject, ObservableObject {
                 // Deliver only after a fresh Apple snapshot confirms this transaction.
                 await reconcileAppleDelivery(transactionID: transactionID)
                 guard !Task.isCancelled else { return }
-                guard hasDeliveredAppleTransaction(transactionID) else {
+                guard hasDeliveredAppleTransaction(transactionID) || hasActiveVerifiedPurchaseGrace(for: transactionID) else {
                     purchaseState = .failedVerification
                     recordPurchaseOutcomeError(for: .failedVerification)
                     report?(.failed)
                     return
                 }
+                purchaseError = nil
                 purchaseState = .purchased
                 await finish()
                 report?(deliveredOutcome ?? .verifiedUnknown)
@@ -576,6 +577,10 @@ public class StoreViewModel: NSObject, ObservableObject {
     // Another subscription, even for the same product, does not confirm delivery.
     private func hasDeliveredAppleTransaction(_ transactionID: UInt64) -> Bool {
         !appleRefreshPending && verifiedAppleTransactionIDs.contains(transactionID)
+    }
+
+    private func hasActiveVerifiedPurchaseGrace(for transactionID: UInt64) -> Bool {
+        recentVerifiedPurchase?.transactionID == transactionID && appleEntitlementState == .active
     }
 
     private func reconcileAppleDelivery(transactionID: UInt64) async {
