@@ -115,6 +115,30 @@ final class RecentLogsTextTests: XCTestCase {
         XCTAssertEqual(recentLogsText(from: ["logs"], byteLimit: 0), "")
         XCTAssertEqual(recentLogsText(from: [], byteLimit: 10), "")
     }
+
+    func testMultiFileUTF8SplitPreservesNewestLogAndTrimsContinuationBytes() {
+        let newestLog = "default-log-line\n" // 17 bytes
+        let rotatedLog = "あいうえお" // 15 bytes (3 bytes per character)
+
+        // Remaining budget for rotatedLog is 5 bytes: splits "え" leaving 2 continuation bytes + "お" (3 bytes)
+        let result = recentLogsText(from: [newestLog, rotatedLog], byteLimit: 22)
+
+        XCTAssertEqual(
+            result,
+            header + "default-log-line\nお"
+        )
+    }
+
+    func testFourByteEmojiSplitTrimsUpToThreeContinuationBytes() {
+        let log = "😀漢字" // 4 + 3 + 3 = 10 bytes
+        // 9 bytes drops the leading byte of 😀, leaving 3 continuation bytes + 漢字
+        let result = recentLogsText(from: [log], byteLimit: 9)
+
+        XCTAssertEqual(
+            result,
+            header + "漢字"
+        )
+    }
 }
 
 @MainActor

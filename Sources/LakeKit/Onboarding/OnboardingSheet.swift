@@ -1145,6 +1145,9 @@ struct OnboardingCardsView<CardContent: View, RequiredActionContent: View>: View
                     .shadow(color: .black.opacity(0.74), radius: 18, y: 5)
             }
         }
+        .onPreferenceChange(IntroFeatureRowWidthPreferenceKey.self) { width in
+            introFeatureRowWidth = min(width.rounded(.up), 560)
+        }
         .frame(maxWidth: 560, alignment: .leading)
         .padding(.horizontal, 24)
     }
@@ -1186,9 +1189,6 @@ struct OnboardingCardsView<CardContent: View, RequiredActionContent: View>: View
             }
         }
         .environment(\.colorScheme, .dark)
-        .onPreferenceChange(IntroFeatureRowWidthPreferenceKey.self) { width in
-            introFeatureRowWidth = min(width.rounded(.up), 560)
-        }
         .animation(reduceMotion ? nil : .movingParts.easeInExponential(duration: 0.64), value: introReveal.visibleFeatureCount)
         .frame(maxWidth: 560, alignment: .leading)
     }
@@ -1405,6 +1405,12 @@ struct OnboardingCardsView<CardContent: View, RequiredActionContent: View>: View
         .onChange(of: reduceMotion) { _ in
             guard isShowingFullScreenIntro else { return }
             scheduleIntroFeatureAnimationIfNeeded()
+        }
+        .transaction { transaction in
+            if reduceMotion {
+                transaction.animation = nil
+                transaction.disablesAnimations = true
+            }
         }
         .onChange(of: currentIntroFeatures.count) { _ in
             guard isShowingFullScreenIntro else { return }

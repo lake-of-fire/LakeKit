@@ -1,4 +1,5 @@
 import XCTest
+import SwiftUI
 @testable import LakeKit
 
 private actor EnhancedSearchDebounceGate {
@@ -275,5 +276,56 @@ final class EnhancedSearchableRequestTests: XCTestCase {
         await replacement.value
         XCTAssertTrue(output.values.isEmpty)
         XCTAssertFalse(coordinator.cancel(), "A settled request does not need to resume")
+    }
+
+    func testNativePlacementAdmitsNonEmptyQueryWithoutNativePresentationBindingSupport() {
+        XCTAssertTrue(
+            EnhancedSearchablePlatformPolicy.admitsRequest(
+                isVisible: true,
+                isCurrentChange: true,
+                matchesCurrentText: true,
+                placement: .native(.automatic),
+                canHide: true,
+                isPresented: false,
+                text: "日本語",
+                supportsNativePresentationBinding: false
+            )
+        )
+        XCTAssertFalse(
+            EnhancedSearchablePlatformPolicy.admitsRequest(
+                isVisible: true,
+                isCurrentChange: true,
+                matchesCurrentText: true,
+                placement: .native(.automatic),
+                canHide: true,
+                isPresented: false,
+                text: "日本語",
+                supportsNativePresentationBinding: true
+            )
+        )
+        XCTAssertTrue(
+            EnhancedSearchablePlatformPolicy.admitsRequest(
+                isVisible: true,
+                isCurrentChange: true,
+                matchesCurrentText: true,
+                placement: .native(.automatic),
+                canHide: true,
+                isPresented: true,
+                text: "日本語",
+                supportsNativePresentationBinding: true
+            )
+        )
+        XCTAssertFalse(
+            EnhancedSearchablePlatformPolicy.admitsRequest(
+                isVisible: true,
+                isCurrentChange: true,
+                matchesCurrentText: true,
+                placement: .contentTop,
+                canHide: true,
+                isPresented: false,
+                text: "日本語",
+                supportsNativePresentationBinding: false
+            )
+        )
     }
 }
