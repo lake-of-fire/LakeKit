@@ -457,7 +457,10 @@ fileprivate struct PurchaseOptionVersionView: View {
         //        .clipped()
         //        .buttonBorderShape(.roundedRectangle)
         //        .border(Color.accentColor, width: 2)
-        .task(id: storeProduct.id) { @MainActor in
+        // A storefront refresh can replace the product without changing its ID.
+        .task(id: product) { @MainActor in
+            prePurchaseSubInfo = nil
+            offerSubtitle = nil
             canMakePayments = AppStore.canMakePayments
             
             await refreshNonSubscriptionPurchaseState()
@@ -465,15 +468,10 @@ fileprivate struct PurchaseOptionVersionView: View {
             if presentationState != .purchased {
                 // Offer metadata must never change the shared purchase activity.
                 let priceViewModel = PriceViewModel(storeHelper: storeHelper, purchaseState: .constant(purchaseState))
-                prePurchaseSubInfo = await priceViewModel.getPrePurchaseSubscriptionInfo(productId: product.id)
-                if let prePurchaseSubInfo {
-                    offerSubtitle = createOfferDisplay(
-                        product: product,
-                        prePurchaseSubInfo: prePurchaseSubInfo
-                    )
-                } else {
-                    
-                }
+                let info = await priceViewModel.getPrePurchaseSubscriptionInfo(productId: product.id)
+                guard !Task.isCancelled, let info else { return }
+                prePurchaseSubInfo = info
+                offerSubtitle = createOfferDisplay(product: product, prePurchaseSubInfo: info)
             }
         }
         .onChange(of: storeHelper.purchasedProducts) { _ in

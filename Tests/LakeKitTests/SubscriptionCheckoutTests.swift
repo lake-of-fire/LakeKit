@@ -7,6 +7,7 @@ import XCTest
 final class SubscriptionCheckoutTests: XCTestCase {
     private final class Input {
         var region: String? = "GBR"
+        var quotedProductID = "premium"
         var price: Decimal = 8
         var quotes = 0
         var purchases = 0
@@ -14,10 +15,10 @@ final class SubscriptionCheckoutTests: XCTestCase {
     }
 
     private func request(_ checkout: SubscriptionCheckout, _ input: Input) {
-        checkout.begin(terms: "Full terms", storefront: { input.region }, quote: {
+        checkout.begin(productID: "premium", terms: "Full terms", storefront: { input.region }, quote: {
             input.quotes += 1
             let disclosure = try UKSubscriptionDisclosure(
-                productID: "premium", title: "Premium", price: input.price, currencyCode: "GBP",
+                productID: input.quotedProductID, title: "Premium", price: input.price, currencyCode: "GBP",
                 unit: .month, value: 1, intro: nil, now: Date()
             )
             return .init(disclosure: disclosure) { input.purchases += 1 }
@@ -50,6 +51,49 @@ final class SubscriptionCheckoutTests: XCTestCase {
         await checkout.validation?.value
         XCTAssertNotNil(checkout.review)
         XCTAssertEqual(input.purchases, 0)
+    }
+
+    func testDirectHandoffIsScopedToRegionAndDismissedPaywall() async throws {
+        let checkout = SubscriptionCheckout()
+        let input = Input()
+        input.region = "JPN"
+        request(checkout, input)
+        await checkout.validation?.value
+        let old = try XCTUnwrap(checkout.submission)
+        XCTAssertTrue(old.matches(productID: "premium", currentRegion: "JPN"))
+        XCTAssertFalse(old.matches(productID: "student", currentRegion: "JPN"))
+        XCTAssertFalse(old.matches(productID: "premium", currentRegion: "GBR"))
+        XCTAssertFalse(old.matches(productID: "premium", currentRegion: nil))
+        request(checkout, input)
+        XCTAssertEqual(input.purchases, 1)
+
+        checkout.cancel()
+        XCTAssertNil(checkout.submission)
+        input.region = "GBR"
+        request(checkout, input)
+        await checkout.validation?.value
+        let review = try XCTUnwrap(checkout.review)
+        checkout.confirm(review.id)
+        await checkout.validation?.value
+        let current = try XCTUnwrap(checkout.submission)
+        checkout.finish(old)
+        XCTAssertEqual(checkout.submission?.id, current.id)
+        XCTAssertEqual(checkout.review?.id, review.id)
+        XCTAssertTrue(current.matches(productID: "premium", currentRegion: "GBR"))
+        XCTAssertFalse(current.matches(productID: "student", currentRegion: "GBR"))
+        XCTAssertFalse(current.matches(productID: "premium", currentRegion: "JPN"))
+        checkout.finish(current)
+        XCTAssertNil(checkout.review)
+        XCTAssertNil(checkout.submission)
+    }
+
+    func testPaywallReappearingAfterReviewDoesNotResetPendingPurchase() async {
+        var impression = PaywallImpression()
+        XCTAssertTrue(impression.beginPresentation())
+        XCTAssertFalse(impression.shouldReport(isPresented: true, entitlement: .checking))
+        XCTAssertTrue(impression.shouldReport(isPresented: true, entitlement: .inactive))
+        XCTAssertFalse(impression.beginPresentation())
+        XCTAssertFalse(impression.shouldReport(isPresented: true, entitlement: .inactive))
     }
 
     func testPriceChangeRequiresNewConfirmationAndRejectsDuplicateAndStaleTaps() async throws {
@@ -104,7 +148,7 @@ final class SubscriptionCheckoutTests: XCTestCase {
     func testStorefrontChangeDuringQuoteInvalidatesItBeforeDisplay() async {
         let checkout = SubscriptionCheckout()
         let input = Input()
-        checkout.begin(terms: "Terms", storefront: { input.region }, quote: {
+        checkout.begin(productID: "annual", terms: "Terms", storefront: { input.region }, quote: {
             input.region = "JPN"
             let disclosure = try UKSubscriptionDisclosure(
                 productID: "annual", title: "Premium", price: 40, currencyCode: "GBP",
@@ -116,6 +160,41 @@ final class SubscriptionCheckoutTests: XCTestCase {
         await checkout.validation?.value
         XCTAssertNil(checkout.review)
         XCTAssertEqual(input.errors.count, 1)
+    }
+
+    func testWrongProductCannotReplaceAnApprovedOffer() async throws {
+        let checkout = SubscriptionCheckout()
+        let input = Input()
+        request(checkout, input)
+        await checkout.validation?.value
+        let review = try XCTUnwrap(checkout.review)
+        input.quotedProductID = "other"
+        checkout.confirm(review.id)
+        await checkout.validation?.value
+        XCTAssertNil(checkout.review)
+        XCTAssertNil(checkout.submission)
+        XCTAssertEqual(input.errors.count, 1)
+        XCTAssertEqual(input.purchases, 0)
+    }
+
+    func testAnotherWindowCanDismissItsReviewDuringSubmission() async throws {
+        let first = SubscriptionCheckout()
+        let second = SubscriptionCheckout()
+        let input = Input()
+        request(first, input)
+        request(second, input)
+        await first.validation?.value
+        await second.validation?.value
+        let review = try XCTUnwrap(first.review)
+        first.confirm(review.id)
+        await first.validation?.value
+        XCTAssertNotNil(first.submission)
+        XCTAssertNil(second.submission)
+        XCTAssertNotNil(second.review)
+        second.cancel()
+        XCTAssertNil(second.review)
+        XCTAssertEqual(first.submission?.review?.id, review.id)
+        XCTAssertEqual(input.purchases, 1)
     }
 
     func testQuoteFailureDoesNotSubmit() async {

@@ -248,18 +248,18 @@ public class StoreViewModel: NSObject, ObservableObject {
             }
             purchaseError = nil
             let id = storeKitProduct.id
-            checkout.begin(terms: terms, storefront: { await Storefront.current?.countryCode }, quote: { [weak self, weak checkout] in
+            checkout.begin(productID: id, terms: terms, storefront: { await Storefront.current?.countryCode }, quote: { [weak self, weak checkout] in
                 guard let product = try await Product.products(for: [id]).first, product.id == id else {
                     throw UKSubscriptionDisclosure.DisclosureError.unsupportedProduct
                 }
                 let disclosure = try await UKSubscriptionDisclosure.load(product: product, now: Date())
                 return .init(disclosure: disclosure) { [weak self, weak checkout] in
                     guard let self, let checkout else { return }
-                    self.startSubscription(product, checkout: checkout, expectedRegion: "GBR")
+                    self.startSubscription(product, checkout: checkout)
                 }
-            }, otherStorefront: { [weak self, weak checkout] region in
+            }, otherStorefront: { [weak self, weak checkout] _ in
                 guard let self, let checkout else { return }
-                self.startSubscription(storeKitProduct, checkout: checkout, expectedRegion: region)
+                self.startSubscription(storeKitProduct, checkout: checkout)
             }, failure: { [weak self] message in
                 self?.purchaseError = message
             })
@@ -294,25 +294,30 @@ public class StoreViewModel: NSObject, ObservableObject {
         }
     }
 
-    private func startSubscription(_ product: Product, checkout: SubscriptionCheckout? = nil,
-                                   expectedRegion: String? = nil) {
+    private func startSubscription(_ product: Product, checkout: SubscriptionCheckout? = nil) {
+        let submission = checkout?.submission
+        guard ukSubscriptionTerms == nil || submission != nil else { return }
         let started = admitPurchase(productID: product.id) {
-            let review = checkout?.review
             let originalReport = checkout == nil ? self.onSubscriptionPurchaseStarted?() : nil
             return {
-                defer { checkout?.cancel() }
-                if let expectedRegion {
-                    guard await Storefront.current?.countryCode == expectedRegion,
-                          !Task.isCancelled, !self.isSubscribed, !self.isRestoringPurchases,
+                defer { if let submission { checkout?.finish(submission) } }
+                if let submission {
+                    let currentRegion = await Storefront.current?.countryCode
+                    guard !Task.isCancelled, checkout?.submission?.id == submission.id else { return }
+                    guard submission.matches(productID: product.id, currentRegion: currentRegion),
+                          !self.isSubscribed, !self.isRestoringPurchases,
                           (self.products + self.studentProducts).contains(where: {
                               $0.selectedProduct(pendingReferralCode: self.pendingReferralCode).id == product.id
                           }) else {
                         self.purchaseError = "The App Store or your plan changed. Please select a plan again."
                         return
                     }
-                    if expectedRegion == "GBR" {
-                        guard let review, checkout?.review?.id == review.id,
-                              review.disclosure.productID == product.id else { return }
+                    guard AppStore.canMakePayments else {
+                        self.setPurchaseState(.userCannotMakePayments)
+                        self.recordPurchaseOutcomeError(for: .userCannotMakePayments)
+                        return
+                    }
+                    if let review = submission.review {
                         do {
                             try SubscriptionTermsArchive.save(review.fullText)
                         } catch {
@@ -324,12 +329,12 @@ public class StoreViewModel: NSObject, ObservableObject {
                 let report = checkout == nil ? originalReport : self.onSubscriptionPurchaseStarted?()
                 let appAccountToken = Self.getOrCreateAppAccountToken()
                 if let outcome = await self.purchaseSubscription(product, appAccountToken: appAccountToken,
-                                                                 expectedRegion: expectedRegion) {
+                                                                 expectedRegion: submission?.region) {
                     report?(outcome)
                 }
             }
         }
-        if !started { checkout?.cancel() }
+        if !started, let submission { checkout?.finish(submission) }
     }
 
     private func setPurchaseState(_ state: PurchaseState) {

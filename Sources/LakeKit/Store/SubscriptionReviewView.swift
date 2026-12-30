@@ -6,7 +6,9 @@ struct SubscriptionReviewView: View {
     @ObservedObject var store: StoreViewModel
     @State private var showingTerms = false
 
-    private var busy: Bool { checkout.checking || store.purchaseState == .inProgress }
+    // Other windows share the store's purchase lock, but can still close their own review.
+    private var submitting: Bool { checkout.submission != nil }
+    private var busy: Bool { checkout.checking || submitting || store.purchaseState == .inProgress }
 
     var body: some View {
         if let review = checkout.review {
@@ -16,7 +18,7 @@ struct SubscriptionReviewView: View {
                     Text("Review subscription").font(.headline).accessibilityAddTraits(.isHeader)
                     Spacer()
                     Button("Cancel", role: .cancel) { checkout.cancel() }
-                        .disabled(store.purchaseState == .inProgress)
+                        .disabled(submitting)
                 }.padding()
                 Divider()
                 ScrollView {
@@ -46,14 +48,16 @@ struct SubscriptionReviewView: View {
                         Text("Access starts after Apple confirms your purchase. Requires a compatible device and an Apple Account. Internet access is needed for purchases and syncing.")
                             .font(.callout)
                         Button("Full subscription terms") { showingTerms = true }
+                            .disabled(checkout.checking || submitting)
                         Link("Privacy policy", destination: store.privacyPolicy)
+                            .disabled(checkout.checking || submitting)
                         Text("A copy of these terms will be saved on this device in Account settings when you continue to Apple. The copy doesn’t confirm a purchase.")
                             .font(.footnote).foregroundColor(.secondary)
                         Button {
                             checkout.confirm(review.id)
                         } label: {
                             HStack {
-                                if busy { ProgressView() }
+                                if checkout.checking || submitting { ProgressView() }
                                 Text(info.subscribeTitle).bold().fixedSize(horizontal: false, vertical: true)
                             }.frame(maxWidth: .infinity).padding(.vertical, 6)
                         }
@@ -65,7 +69,7 @@ struct SubscriptionReviewView: View {
                     .padding()
                 }.id(review.id)
             }
-            .interactiveDismissDisabled(store.purchaseState == .inProgress)
+            .interactiveDismissDisabled(submitting)
             .sheet(isPresented: $showingTerms) {
                 SubscriptionTermsView(text: review.fullText)
             }

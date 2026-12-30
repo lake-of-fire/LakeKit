@@ -474,6 +474,15 @@ struct FreeTierDisclosureGroup<Content: View>: View {
 /// A pending entitlement can resolve to a subscriber and dismiss the sheet.
 struct PaywallImpression {
     private var reported = false
+    private var hasAppeared = false
+
+    /// A full-screen review can make the paywall disappear and reappear.
+    /// Only a new paywall presentation should retire pending purchases or errors.
+    mutating func beginPresentation() -> Bool {
+        guard !hasAppeared else { return false }
+        hasAppeared = true
+        return true
+    }
 
     mutating func shouldReport(isPresented: Bool, entitlement: SubscriptionEntitlementState) -> Bool {
         guard isPresented, entitlement == .inactive, !reported else { return false }
@@ -926,8 +935,11 @@ public struct StoreView: View {
         }
         .overlay {
             if checkout.checking && checkout.review == nil {
-                ProgressView("Checking subscription…")
-                    .padding().background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
+                VStack(spacing: 12) {
+                    ProgressView("Checking subscription…")
+                    Button("Cancel", role: .cancel) { checkout.cancel() }
+                }
+                .padding().background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
             }
         }
         .task {
@@ -939,7 +951,12 @@ public struct StoreView: View {
             }
         }
         .onChange(of: pendingReferralCode) { _ in checkout.cancel() }
-        .onChange(of: isPresented) { if !$0 { checkout.cancel() } }
+        .onChange(of: isPresented) { presented in
+            if !presented {
+                checkout.cancel()
+                impression = PaywallImpression()
+            }
+        }
         .onDisappear {
             // A full-screen presentation can hide its presenting paywall.
             if checkout.review == nil || !isPresented { checkout.cancel() }
@@ -949,6 +966,7 @@ public struct StoreView: View {
         }
         .onAppear {
             reportPaywallIfEligible()
+            guard impression.beginPresentation() else { return }
             storeViewModel.clearPendingPurchaseState()
             if !storeViewModel.isRestoringPurchases {
                 storeViewModel.restorePurchasesError = nil
@@ -1009,6 +1027,7 @@ public struct StoreView: View {
             purchaseState: $storeViewModel.purchaseState,
             maxWidth: maxWidth
         ) { storeProduct, product in
+            guard isPresented else { return }
             storeViewModel.purchase(
                 storeProduct: storeProduct,
                 storeKitProduct: product,
@@ -1016,6 +1035,7 @@ public struct StoreView: View {
                 checkout: checkout
             )
         }
+        .disabled(checkout.checking)
         //        .frame(maxWidth: productOptionFrameMaxWidth)
         //            .frame(maxHeight: .infinity)
         .fixedSize(horizontal: false, vertical: true)
