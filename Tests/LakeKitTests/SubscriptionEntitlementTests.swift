@@ -1926,6 +1926,156 @@ final class SubscriptionEntitlementTests: XCTestCase {
     }
 
     @MainActor
+    func testRecordVerifiedPurchaseSurvivesTransientEmptySnapshotAndRespectsRevocationAndExpiry() async {
+        await withModel { model in
+            var currentTime = Date(timeIntervalSince1970: 1_000_000)
+            model.now = { currentTime }
+            model.verifiedPurchaseGraceInterval = 30
+            model.restorePurchasesError = "Previous error"
+
+            var snapshot: [SubscriptionEntitlement] = []
+            model.entitlementClient.current = { snapshot }
+
+            // Direct verified purchase unlocks immediately, even before StoreKit's cache catches up.
+            XCTAssertTrue(model.recordVerifiedPurchase(
+                productID: Self.annual,
+                transactionID: 10,
+                expirationDate: currentTime.addingTimeInterval(3600)
+            ))
+            XCTAssertTrue(model.isSubscribed)
+            XCTAssertFalse(AdsViewModel.shared.showAds)
+            XCTAssertNil(model.restorePurchasesError)
+
+            // Transient empty currentEntitlements snapshot within the grace window keeps access active.
+            await model.reconcileEntitlements()
+            XCTAssertEqual(model.entitlementState, .active)
+
+            snapshot = [.verified(productID: Self.annual, revoked: true, transactionID: 20)]
+            await model.reconcileEntitlements()
+            XCTAssertTrue(model.isSubscribed, "Revocation of a different transaction for the same SKU preserves grace")
+
+            snapshot = [.verified(productID: Self.annual, revoked: true, transactionID: 10)]
+            await model.reconcileEntitlements()
+            XCTAssertEqual(model.entitlementState, .inactive)
+            XCTAssertFalse(model.isSubscribed)
+
+            // After the grace window expires, an empty snapshot returns to inactive.
+            snapshot = []
+            XCTAssertTrue(model.recordVerifiedPurchase(
+                productID: Self.annual,
+                transactionID: 10,
+                expirationDate: currentTime.addingTimeInterval(3600)
+            ))
+            XCTAssertEqual(model.entitlementState, .active)
+            currentTime = currentTime.addingTimeInterval(31)
+            await model.reconcileEntitlements()
+            XCTAssertEqual(model.entitlementState, .inactive)
+
+            // An unknown or already-expired purchase never grants access.
+            XCTAssertFalse(model.recordVerifiedPurchase(productID: "com.example.unknown", transactionID: 99))
+            XCTAssertFalse(model.recordVerifiedPurchase(
+                productID: Self.annual,
+                transactionID: 10,
+                expirationDate: currentTime.addingTimeInterval(-1)
+            ))
+            XCTAssertEqual(model.entitlementState, .inactive)
+        }
+    }
+
+    @MainActor
+    func testRestoreRetriesWhenCurrentEntitlementsLagsAfterSync() async {
+        await withModel { model in
+            model.restoreRetryDelaysNanoseconds = [0, 0]
+            var appleReads = 0
+            var externalReads = 0
+            model.isSubscribedFromElsewhereCallback = { _ in
+                externalReads += 1
+                return false
+            }
+            model.entitlementClient.current = {
+                appleReads += 1
+                return appleReads >= 3 ? [.verified(productID: Self.annual)] : []
+            }
+
+            let error = await model.restorePurchases()
+
+            XCTAssertNil(error)
+            XCTAssertNil(model.restorePurchasesError)
+            XCTAssertTrue(model.isSubscribed)
+            XCTAssertEqual(appleReads, 3)
+            XCTAssertEqual(externalReads, 1, "Post-sync Apple retries must not re-query the external backend")
+            XCTAssertFalse(model.isRestoringPurchases)
+        }
+    }
+
+    @MainActor
+    func testMonitorRevocationAndRestoreClearRecentVerifiedPurchaseGrace() async {
+        await withModel { model in
+            let currentTime = Date(timeIntervalSince1970: 1_000_000)
+            model.now = { currentTime }
+            model.verifiedPurchaseGraceInterval = 30
+            model.entitlementClient.current = { [] }
+
+            var continuation: AsyncStream<SubscriptionEntitlementUpdate>.Continuation!
+            let stream = AsyncStream<SubscriptionEntitlementUpdate> { continuation = $0 }
+            defer { continuation.finish() }
+            model.entitlementClient.updates = { _ in stream }
+            model.startMonitoringEntitlements()
+
+            XCTAssertTrue(model.recordVerifiedPurchase(
+                productID: Self.annual,
+                transactionID: 10,
+                expirationDate: currentTime.addingTimeInterval(3600)
+            ))
+            XCTAssertEqual(model.entitlementState, .active)
+
+            // Terminal evidence for the purchase clears grace even when currentEntitlements is empty.
+            let revokedFinished = EntitlementTestGate<SubscriptionEntitlementState>()
+            continuation.yield(.init(
+                finish: { await revokedFinished.open(model.entitlementState) },
+                transactionID: 10,
+                isTerminal: true
+            ))
+            let stateAfterRevocation = await revokedFinished.wait()
+            XCTAssertEqual(stateAfterRevocation, .inactive)
+            XCTAssertFalse(model.isSubscribed)
+
+            // A failing AppStore.sync() preserves recentVerifiedPurchase grace.
+            XCTAssertTrue(model.recordVerifiedPurchase(
+                productID: Self.annual,
+                transactionID: 10,
+                expirationDate: currentTime.addingTimeInterval(3600)
+            ))
+            model.entitlementClient.sync = { throw FixtureError.offline }
+            let syncError = await model.restorePurchases()
+            XCTAssertEqual(syncError, FixtureError.offline.localizedDescription)
+            await model.reconcileEntitlements()
+            XCTAssertEqual(model.entitlementState, .active)
+
+            // A succeeding AppStore.sync() clears recentVerifiedPurchase so empty currentEntitlements is authoritative.
+            model.entitlementClient.sync = {}
+            let restoreError = await model.restorePurchases()
+            XCTAssertNotNil(restoreError)
+            XCTAssertEqual(model.entitlementState, .inactive)
+        }
+    }
+
+    @MainActor
+    func testRestoreSweepsUnfinishedTransactionsAfterReconciliation() async {
+        await withModel { model in
+            var sweptProductIDs: Set<String> = []
+            model.entitlementClient.current = { [.verified(productID: Self.monthly)] }
+            model.entitlementClient.finishUnfinished = { ids, _ in sweptProductIDs = ids }
+
+            let error = await model.restorePurchases()
+
+            XCTAssertNil(error)
+            XCTAssertTrue(model.isSubscribed)
+            XCTAssertEqual(sweptProductIDs, [Self.monthly, Self.annual])
+        }
+    }
+
+    @MainActor
     private func withModel(defaults: UserDefaults? = nil, _ body: @MainActor (StoreViewModel) async -> Void) async {
         let suiteName = "LakeKit.SubscriptionEntitlementTests." + UUID().uuidString
         let isolatedDefaults = defaults ?? UserDefaults(suiteName: suiteName)!
