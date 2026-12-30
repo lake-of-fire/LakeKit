@@ -61,6 +61,7 @@ public class StoreViewModel: NSObject, ObservableObject {
     @Published public var headline: String
     @Published public var subheadline: String
     public let purchaseEnvironmentNotice: String?
+    let ukSubscriptionTerms: String?
     @Published public var productGroupHeading: String
     @Published public var productGroupSubtitle: String?
     @Published public var freeTierExplanation: String?
@@ -156,6 +157,7 @@ public class StoreViewModel: NSObject, ObservableObject {
         headline: String,
         subheadline: String,
         purchaseEnvironmentNotice: String? = nil,
+        ukSubscriptionTerms: String? = nil,
         productGroupHeading: String,
         productGroupSubtitle: String?,
         freeTierExplanation: String? = nil,
@@ -184,6 +186,7 @@ public class StoreViewModel: NSObject, ObservableObject {
         self.headline = headline
         self.subheadline = subheadline
         self.purchaseEnvironmentNotice = purchaseEnvironmentNotice
+        self.ukSubscriptionTerms = ukSubscriptionTerms
         self.productGroupHeading = productGroupHeading
         self.productGroupSubtitle = productGroupSubtitle
         self.freeTierExplanation = freeTierExplanation
@@ -231,18 +234,35 @@ public class StoreViewModel: NSObject, ObservableObject {
     }
     
     @MainActor
-    public func purchase(storeProduct: StoreProduct, storeKitProduct: Product, priceViewModel: PriceViewModel) {
+    public func purchase(storeProduct: StoreProduct, storeKitProduct: Product, priceViewModel: PriceViewModel,
+                         checkout: SubscriptionCheckout? = nil) {
         guard storeProduct.filterPurchase(storeProduct) else { return }
         if storeKitProduct.type == .autoRenewable {
-            admitPurchase(productID: storeKitProduct.id) {
-                let report = self.onSubscriptionPurchaseStarted?()
-                return {
-                    let appAccountToken = Self.getOrCreateAppAccountToken()
-                    if let outcome = await self.purchaseSubscription(storeKitProduct, appAccountToken: appAccountToken) {
-                        report?(outcome)
-                    }
-                }
+            guard let terms = ukSubscriptionTerms else {
+                startSubscription(storeKitProduct)
+                return
             }
+            guard let checkout else {
+                purchaseError = "Please open the subscription screen and select a plan."
+                return
+            }
+            purchaseError = nil
+            let id = storeKitProduct.id
+            checkout.begin(terms: terms, storefront: { await Storefront.current?.countryCode }, quote: { [weak self, weak checkout] in
+                guard let product = try await Product.products(for: [id]).first, product.id == id else {
+                    throw UKSubscriptionDisclosure.DisclosureError.unsupportedProduct
+                }
+                let disclosure = try await UKSubscriptionDisclosure.load(product: product, now: Date())
+                return .init(disclosure: disclosure) { [weak self, weak checkout] in
+                    guard let self, let checkout else { return }
+                    self.startSubscription(product, checkout: checkout, expectedRegion: "GBR")
+                }
+            }, otherStorefront: { [weak self, weak checkout] region in
+                guard let self, let checkout else { return }
+                self.startSubscription(storeKitProduct, checkout: checkout, expectedRegion: region)
+            }, failure: { [weak self] message in
+                self?.purchaseError = message
+            })
             return
         }
         performPurchase(productID: storeKitProduct.id) {
@@ -272,6 +292,44 @@ public class StoreViewModel: NSObject, ObservableObject {
                 self.recordPurchaseThrownError(error)
             }
         }
+    }
+
+    private func startSubscription(_ product: Product, checkout: SubscriptionCheckout? = nil,
+                                   expectedRegion: String? = nil) {
+        let started = admitPurchase(productID: product.id) {
+            let review = checkout?.review
+            let originalReport = checkout == nil ? self.onSubscriptionPurchaseStarted?() : nil
+            return {
+                defer { checkout?.cancel() }
+                if let expectedRegion {
+                    guard await Storefront.current?.countryCode == expectedRegion,
+                          !Task.isCancelled, !self.isSubscribed, !self.isRestoringPurchases,
+                          (self.products + self.studentProducts).contains(where: {
+                              $0.selectedProduct(pendingReferralCode: self.pendingReferralCode).id == product.id
+                          }) else {
+                        self.purchaseError = "The App Store or your plan changed. Please select a plan again."
+                        return
+                    }
+                    if expectedRegion == "GBR" {
+                        guard let review, checkout?.review?.id == review.id,
+                              review.disclosure.productID == product.id else { return }
+                        do {
+                            try SubscriptionTermsArchive.save(review.fullText)
+                        } catch {
+                            self.purchaseError = "Couldn’t save your subscription terms. Check your available storage and try again."
+                            return
+                        }
+                    }
+                }
+                let report = checkout == nil ? originalReport : self.onSubscriptionPurchaseStarted?()
+                let appAccountToken = Self.getOrCreateAppAccountToken()
+                if let outcome = await self.purchaseSubscription(product, appAccountToken: appAccountToken,
+                                                                 expectedRegion: expectedRegion) {
+                    report?(outcome)
+                }
+            }
+        }
+        if !started { checkout?.cancel() }
     }
 
     private func setPurchaseState(_ state: PurchaseState) {
@@ -310,13 +368,17 @@ public class StoreViewModel: NSObject, ObservableObject {
 
     /// Purchases an auto-renewable subscription directly through StoreKit 2 with explicit scene/window
     /// confirmation context (avoiding iOS 18 scene-lookup failures) and grants access before finishing.
-    private func purchaseSubscription(_ product: Product, appAccountToken: UUID) async -> SubscriptionPurchaseOutcome? {
+    private func purchaseSubscription(_ product: Product, appAccountToken: UUID,
+                                      expectedRegion: String?) async -> SubscriptionPurchaseOutcome? {
         guard AppStore.canMakePayments else {
             setPurchaseState(.userCannotMakePayments)
             recordPurchaseOutcomeError(for: .userCannotMakePayments)
             return .failed
         }
-        let options: Set<Product.PurchaseOption> = [.appAccountToken(appAccountToken)]
+        var options: Set<Product.PurchaseOption> = [.appAccountToken(appAccountToken)]
+        if let expectedRegion {
+            options.insert(.onStorefrontChange { $0.countryCode == expectedRegion })
+        }
         do {
             let result: Product.PurchaseResult
             #if os(iOS)

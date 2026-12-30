@@ -502,6 +502,7 @@ public struct StoreView: View {
     @State private var purchaseOptionsMaxHeight: CGFloat = 0
     @State private var isRetryingProducts = false
     @State private var impression = PaywallImpression()
+    @StateObject private var checkout = SubscriptionCheckout()
     
     public var productGridColumns: [GridItem] {
 #if os(iOS)
@@ -917,6 +918,32 @@ public struct StoreView: View {
                 }
             }
         }
+        .sheet(isPresented: Binding(
+            get: { checkout.review != nil },
+            set: { if !$0 { checkout.cancel() } }
+        )) {
+            SubscriptionReviewView(checkout: checkout, store: storeViewModel)
+        }
+        .overlay {
+            if checkout.checking && checkout.review == nil {
+                ProgressView("Checking subscription…")
+                    .padding().background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
+            }
+        }
+        .task {
+            guard storeViewModel.ukSubscriptionTerms != nil else { return }
+            for await _ in Storefront.updates {
+                guard !Task.isCancelled else { return }
+                checkout.cancel()
+                retryLoadingProducts(rebuildCaches: true)
+            }
+        }
+        .onChange(of: pendingReferralCode) { _ in checkout.cancel() }
+        .onChange(of: isPresented) { if !$0 { checkout.cancel() } }
+        .onDisappear {
+            // A full-screen presentation can hide its presenting paywall.
+            if checkout.review == nil || !isPresented { checkout.cancel() }
+        }
         .onChange(of: storeViewModel.entitlementState) { _ in
             reportPaywallIfEligible()
         }
@@ -985,7 +1012,8 @@ public struct StoreView: View {
             storeViewModel.purchase(
                 storeProduct: storeProduct,
                 storeKitProduct: product,
-                priceViewModel: priceViewModel
+                priceViewModel: priceViewModel,
+                checkout: checkout
             )
         }
         //        .frame(maxWidth: productOptionFrameMaxWidth)

@@ -1,0 +1,115 @@
+import Foundation
+import StoreKit
+import XCTest
+@testable import LakeKit
+
+final class UKSubscriptionDisclosureTests: XCTestCase {
+    private typealias Disclosure = UKSubscriptionDisclosure
+    private typealias Intro = Disclosure.Intro
+
+    private func quote(
+        id: String = "monthly",
+        price: Decimal = Decimal(799) / 100,
+        currency: String = "GBP",
+        unit: Product.SubscriptionPeriod.Unit = .month,
+        value: Int = 1,
+        intro: Intro? = nil,
+        date: String = "2027-01-31T12:00:00Z"
+    ) throws -> Disclosure {
+        try Disclosure(productID: id, title: "Premium", price: price, currencyCode: currency,
+                       unit: unit, value: value, intro: intro,
+                       now: XCTUnwrap(ISO8601DateFormatter().date(from: date)))
+    }
+
+    func testMonthlyPaymentAndInitialWithdrawalOnly() throws {
+        let terms = try quote()
+        XCTAssertEqual(terms.amountDue, "£7.99")
+        XCTAssertEqual(terms.billing, "per month")
+        XCTAssertNil(terms.monthlyEquivalent)
+        XCTAssertEqual(terms.subscribeTitle, "Subscribe for £7.99 per month")
+        XCTAssertTrue(terms.summary.contains("minimum total is £7.99"))
+        XCTAssertTrue(terms.summary.contains("Every six months"))
+        XCTAssertTrue(terms.summary.contains("14–30 days"))
+        XCTAssertTrue(terms.summary.contains("24 hours"))
+        XCTAssertTrue(terms.summary.contains("14 days of the date on your subscription receipt"))
+        XCTAssertTrue(terms.summary.contains("Withdraw Transaction"))
+        XCTAssertFalse(terms.summary.contains("annual renewal"))
+        XCTAssertFalse(terms.summary.contains("first full-price"))
+    }
+
+    func testAnnualPlansKeepBilledTotalAndShowRoundedEquivalent() throws {
+        for (pence, annual, monthly) in [(3999, "£39.99", "£3.33"), (1499, "£14.99", "£1.25")] {
+            let terms = try quote(id: "annual", price: Decimal(pence) / 100, unit: .year)
+            XCTAssertEqual(terms.amountDue, annual)
+            XCTAssertEqual(terms.billing, "per year")
+            XCTAssertEqual(terms.monthlyEquivalent, "About \(monthly) a month")
+            XCTAssertEqual(terms.subscribeTitle, "Subscribe for \(annual) per year")
+            XCTAssertTrue(terms.summary.contains("30–40 days and 5–10 days"))
+            XCTAssertTrue(terms.summary.contains("14 days after each annual renewal"))
+            XCTAssertTrue(terms.summary.contains("minimum total is \(annual)"))
+            for section in terms.sections {
+                XCTAssertTrue(terms.summary.contains(section.heading + "\n" + section.text))
+            }
+        }
+    }
+
+    func testMonthlyDiscountUsesCalendarMonthAndFirstHigherPrice() throws {
+        let offer = Intro(mode: .payAsYouGo, price: Decimal(699) / 100, unit: .month, value: 1, count: 1)
+        let terms = try quote(intro: offer)
+        XCTAssertEqual(terms.amountDue, "£6.99")
+        XCTAssertEqual(terms.billing, "for the first month")
+        XCTAssertNil(terms.monthlyEquivalent)
+        XCTAssertTrue(terms.summary.contains("£7.99 per month"))
+        XCTAssertTrue(terms.summary.contains("28 February 2027"))
+        XCTAssertTrue(terms.summary.contains("27 February 2027"))
+        XCTAssertTrue(terms.summary.contains("20–30 days"))
+        XCTAssertTrue(terms.summary.contains("14–30 days"))
+        XCTAssertFalse(terms.summary.contains("free trial"))
+        XCTAssertNotEqual(terms, try quote())
+        XCTAssertNotEqual(terms, try quote(intro: offer, date: "2027-02-01T12:00:00Z"))
+    }
+
+    func testStudentReferralUsesBothAnnualRatesAndLeapYearCalendar() throws {
+        let offer = Intro(mode: .payAsYouGo, price: Decimal(999) / 100, unit: .year, value: 1, count: 1)
+        let terms = try quote(id: "student", price: Decimal(1299) / 100, unit: .year,
+                              intro: offer, date: "2028-02-29T12:00:00Z")
+        XCTAssertEqual(terms.monthlyEquivalent, "About £0.83 a month")
+        XCTAssertTrue(terms.summary.contains("£12.99 per year (about £1.08 a month)"))
+        XCTAssertTrue(terms.summary.contains("28 February 2029"))
+        XCTAssertTrue(terms.summary.contains("minimum total is £9.99"))
+        XCTAssertTrue(terms.summary.contains("20–30 days"))
+        XCTAssertTrue(terms.summary.contains("30–40 days and 5–10 days"))
+    }
+
+    func testTrialStatesFuturePaymentAndUsesUKDateEvenWhenUTCDayDiffers() throws {
+        let offer = Intro(mode: .freeTrial, price: 0, unit: .week, value: 1, count: 1)
+        let terms = try quote(intro: offer, date: "2027-06-01T23:30:00Z")
+        XCTAssertEqual(terms.amountDue, "£0.00")
+        XCTAssertEqual(terms.subscribeTitle, "Start free trial, then £7.99 per month")
+        XCTAssertTrue(terms.summary.contains("9 June 2027"))
+        XCTAssertTrue(terms.summary.contains("1–2 days"))
+        XCTAssertTrue(terms.summary.contains("minimum total is £0.00"))
+    }
+
+    func testConfirmationDetectsChangedIdentityAndPrice() throws {
+        let terms = try quote()
+        XCTAssertEqual(terms, try quote())
+        XCTAssertNotEqual(terms, try quote(id: "other"))
+        XCTAssertNotEqual(terms, try quote(price: 8))
+    }
+
+    func testUnsupportedTermsDoNotFallBackToAStandardPrice() {
+        XCTAssertThrowsError(try quote(currency: "USD"))
+        XCTAssertThrowsError(try quote(price: 0))
+        XCTAssertThrowsError(try quote(unit: .week))
+        XCTAssertThrowsError(try quote(value: 3))
+        for offer in [
+            Intro(mode: .freeTrial, price: 0, unit: .week, value: 2, count: 1),
+            Intro(mode: .payAsYouGo, price: 5, unit: .month, value: 1, count: 3),
+            Intro(mode: .payAsYouGo, price: 5, unit: .year, value: 1, count: 1),
+            Intro(mode: .payUpFront, price: 5, unit: .month, value: 1, count: 1)
+        ] {
+            XCTAssertThrowsError(try quote(intro: offer))
+        }
+    }
+}
