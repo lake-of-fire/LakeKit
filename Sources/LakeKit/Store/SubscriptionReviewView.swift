@@ -24,8 +24,8 @@ struct SubscriptionReviewView: View {
                         .disabled(submitting)
                 }.padding()
                 Divider()
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 16) {
+                ReviewPages {
+                    VStack(alignment: .leading, spacing: 12) {
                         if let notice = store.purchaseEnvironmentNotice {
                             Text(notice).font(.callout).bold()
                         }
@@ -48,13 +48,13 @@ struct SubscriptionReviewView: View {
                             }.accessibilityElement(children: .combine)
                         }
                         Divider()
-                        Text("Access starts after Apple confirms your purchase. Requires a compatible device and an Apple Account. Internet access is needed for purchases and syncing.")
+                        Text("Access starts when Apple confirms your purchase. You need a compatible device, an Apple Account and internet access for purchases and syncing.")
                             .font(.callout)
                         Button("Full subscription terms") { showingTerms = true }
                             .disabled(checkout.checking || submitting)
                         Link("Privacy policy", destination: store.privacyPolicy)
                             .disabled(checkout.checking || submitting)
-                        Text("A copy of these terms will be saved on this device in Account settings when you continue to Apple. The copy doesn’t confirm a purchase.")
+                        Text("When you continue to Apple, we’ll save these terms in Account settings on this device. This copy isn’t a receipt.")
                             .font(.footnote).foregroundColor(.secondary)
                         if !allowed && !submitting && !pending {
                             if store.effectiveAppleEntitlementState == .unavailable {
@@ -64,24 +64,25 @@ struct SubscriptionReviewView: View {
                                 ProgressView("Checking subscription status…")
                             }
                         }
-                        let label = HStack {
-                            if checkout.checking || submitting { ProgressView() }
-                            Text(pending ? "Awaiting approval" : info.subscribeTitle)
-                                .bold().fixedSize(horizontal: false, vertical: true)
-                        }.frame(maxWidth: .infinity).padding(.vertical, 6)
-                        Group {
-                            if #available(iOS 17.0, macOS 14.0, *) {
-                                ReviewPurchaseButton(checkout: checkout, reviewID: review.id, label: label)
-                            } else {
-                                Button { checkout.confirm(review.id) } label: { label }
-                            }
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .disabled(busy || pending || !allowed)
-                        .accessibilityIdentifier("SubscriptionReview.Subscribe")
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding()
+                } confirmation: {
+                    let label = HStack {
+                        if checkout.checking || submitting { ProgressView() }
+                        Text(pending ? "Awaiting approval" : info.subscribeTitle)
+                            .bold().fixedSize(horizontal: false, vertical: true)
+                    }.frame(maxWidth: .infinity).padding(.vertical, 6)
+                    Group {
+                        if #available(iOS 17.0, macOS 14.0, *) {
+                            ReviewPurchaseButton(checkout: checkout, reviewID: review.id, label: label)
+                        } else {
+                            Button { checkout.confirm(review.id) } label: { label }
+                        }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(busy || pending || !allowed)
+                    .accessibilityIdentifier("SubscriptionReview.Subscribe")
                 }.id(review.id)
             }
             .interactiveDismissDisabled(submitting)
@@ -95,6 +96,96 @@ struct SubscriptionReviewView: View {
 #if os(macOS)
             .frame(minWidth: 420, idealWidth: 500, minHeight: 400, idealHeight: 640)
 #endif
+        }
+    }
+}
+
+/// Distances are measured inside the scroll view, excluding the fixed header and footer.
+struct SubscriptionReviewPage: Equatable {
+    let content: CGRect
+    let viewportHeight: CGFloat
+
+    var atEnd: Bool {
+        viewportHeight > 0 && content.height > 0 && content.maxY <= viewportHeight + 1
+    }
+
+    // Aligning the same fractional point in the content and viewport scrolls
+    // by that fraction of the available travel. Leave some overlap for context.
+    var nextAnchor: CGFloat? {
+        let travel = content.height - viewportHeight
+        guard viewportHeight > 0, travel > 0, !atEnd else { return nil }
+        return min(1, (max(0, -content.minY) + viewportHeight * 0.85) / travel)
+    }
+}
+
+private struct ReviewPageKey: PreferenceKey {
+    static var defaultValue: SubscriptionReviewPage? { nil }
+    static func reduce(value: inout SubscriptionReviewPage?, nextValue: () -> SubscriptionReviewPage?) {
+        value = nextValue() ?? value
+    }
+}
+
+private struct ReviewPages<Content: View, Confirmation: View>: View {
+    @ViewBuilder let content: () -> Content
+    @ViewBuilder let confirmation: () -> Confirmation
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Namespace private var scrollSpace
+    @State private var page: SubscriptionReviewPage?
+    @State private var reachedEnd = false
+
+    var body: some View {
+        ScrollViewReader { reader in
+            VStack(spacing: 0) {
+                GeometryReader { viewport in
+                    ScrollView {
+                        content()
+                            .background {
+                                GeometryReader { geometry in
+                                    Color.clear.preference(key: ReviewPageKey.self, value: SubscriptionReviewPage(
+                                        content: geometry.frame(in: .named(scrollSpace)),
+                                        viewportHeight: viewport.size.height
+                                    ))
+                                }
+                            }
+                            .id(scrollSpace)
+                    }
+                    .coordinateSpace(name: scrollSpace)
+                    .onPreferenceChange(ReviewPageKey.self) { measurement in
+                        guard let measurement else { return }
+                        page = measurement
+                        // Reading back or opening full terms should not undo progress.
+                        // A new quote replaces this entire view via the review ID.
+                        if measurement.atEnd { reachedEnd = true }
+                    }
+                }
+                Divider()
+                Group {
+                    if reachedEnd {
+                        confirmation()
+                    } else {
+                        Button {
+                            guard let anchor = page?.nextAnchor else { return }
+                            withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.3)) {
+                                reader.scrollTo(scrollSpace, anchor: UnitPoint(x: 0.5, y: anchor))
+                            }
+                        } label: {
+                            HStack {
+                                Text("Review remaining terms").bold()
+                                    .fixedSize(horizontal: false, vertical: true)
+                                Image(systemName: "arrow.down").accessibilityHidden(true)
+                            }
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 6)
+                        }
+                        .buttonStyle(.bordered)
+                        .foregroundStyle(.primary)
+                        .disabled(page?.nextAnchor == nil)
+                        .accessibilityIdentifier("SubscriptionReview.Next")
+                    }
+                }
+                .padding(.horizontal)
+                .padding(.vertical, 12)
+            }
         }
     }
 }

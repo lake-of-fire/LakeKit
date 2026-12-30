@@ -21,6 +21,32 @@ final class UKSubscriptionDisclosureTests: XCTestCase {
                        now: XCTUnwrap(ISO8601DateFormatter().date(from: date)))
     }
 
+    func testReviewOnlyFinishesWhenTheBottomIsVisibleInALaidOutViewport() {
+        func page(_ height: CGFloat, offset: CGFloat = 0, viewport: CGFloat = 600) -> SubscriptionReviewPage {
+            SubscriptionReviewPage(content: CGRect(x: 0, y: -offset, width: 320, height: height),
+                                   viewportHeight: viewport)
+        }
+        XCTAssertFalse(page(0).atEnd)
+        XCTAssertFalse(page(600, viewport: 0).atEnd)
+        XCTAssertTrue(page(450).atEnd)
+        XCTAssertTrue(page(600).atEnd)
+        XCTAssertNil(page(600).nextAnchor)
+        XCTAssertFalse(page(950, offset: 300).atEnd)
+        XCTAssertEqual(page(950, offset: 300).nextAnchor, 1)
+        XCTAssertTrue(page(950, offset: 349.5).atEnd)
+        XCTAssertTrue(page(950, offset: 360).atEnd)
+    }
+
+    func testReviewPagesOverlapWithoutSkippingLongDisclosures() throws {
+        var offset: CGFloat = 0
+        for expected: CGFloat in [510, 1020, 1400] {
+            let page = SubscriptionReviewPage(content: CGRect(x: 0, y: -offset, width: 320, height: 2000),
+                                              viewportHeight: 600)
+            offset = try XCTUnwrap(page.nextAnchor) * 1400
+            XCTAssertEqual(offset, expected, accuracy: 0.01)
+        }
+    }
+
     func testMonthlyPaymentAndInitialWithdrawalOnly() throws {
         let terms = try quote()
         XCTAssertEqual(terms.amountDue, "£7.99")
