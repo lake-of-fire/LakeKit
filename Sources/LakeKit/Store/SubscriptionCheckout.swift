@@ -6,6 +6,8 @@ import StoreKit
 /// window or a subsequent presentation of the same product.
 @MainActor
 public final class SubscriptionCheckout: ObservableObject {
+    typealias Presenter = @MainActor (Product, Set<Product.PurchaseOption>) async throws -> Product.PurchaseResult
+
     struct Review: Identifiable {
         let id = UUID()
         let disclosure: UKSubscriptionDisclosure
@@ -21,6 +23,7 @@ public final class SubscriptionCheckout: ObservableObject {
         let productID: String
         let region: String
         let review: Review?
+        let presenter: Presenter?
 
         func matches(productID: String, currentRegion: String?) -> Bool {
             guard self.productID == productID, currentRegion == region else { return false }
@@ -29,16 +32,18 @@ public final class SubscriptionCheckout: ObservableObject {
         }
     }
 
-    struct Quote {
-        let disclosure: UKSubscriptionDisclosure
-        let purchase: @MainActor () -> Void
+    enum Quote {
+        case uk(UKSubscriptionDisclosure, purchase: @MainActor () -> Void)
+        case direct(purchase: @MainActor () -> Void)
     }
+
+    private enum CatalogError: Error { case changed }
 
     @Published private(set) var review: Review?
     @Published private(set) var checking = false
     private(set) var validation: Task<Void, Never>?
     @Published private(set) var submission: Submission?
-    private var submit: (() -> Void)?
+    private var submit: (@MainActor (Presenter?) -> Void)?
 
     public init() {}
 
@@ -51,9 +56,14 @@ public final class SubscriptionCheckout: ObservableObject {
         review = nil
     }
 
-    func confirm(_ id: UUID) {
+    func confirm(_ id: UUID, using presenter: Presenter? = nil) {
         guard !checking, review?.id == id else { return }
-        submit?()
+        submit?(presenter)
+    }
+
+    func reviewDisappeared(_ id: UUID) {
+        guard review?.id == id else { return }
+        cancel()
     }
 
     func finish(_ submitted: Submission) {
@@ -62,9 +72,37 @@ public final class SubscriptionCheckout: ObservableObject {
         cancel()
     }
 
-    private func handOff(productID: String, in region: String) {
-        submission = Submission(productID: productID, region: region, review: review)
+    private func handOff(productID: String, in region: String, presenter: Presenter? = nil) {
+        submission = Submission(productID: productID, region: region, review: review, presenter: presenter)
         submit = nil
+    }
+
+    func begin(
+        product: Product, terms: String,
+        refreshCatalog: @escaping @MainActor () -> Void,
+        purchase: @escaping @MainActor (Product) -> Void,
+        failure: @escaping @MainActor (String) -> Void
+    ) {
+        let id = product.id
+        begin(productID: id, terms: terms, storefront: { await Storefront.current?.countryCode }, quote: { region in
+            guard let current = try await Product.products(for: [id]).first, current.id == id else {
+                throw UKSubscriptionDisclosure.DisclosureError.unsupportedProduct
+            }
+            if region == "GBR" {
+                let disclosure = try await UKSubscriptionDisclosure.load(product: current)
+                return .uk(disclosure) { purchase(current) }
+            }
+            // A storefront update can arrive before the displayed tiles refresh.
+            // A direct purchase has no review step to correct a stale price.
+            guard current.type == .autoRenewable, current.price == product.price,
+                  current.priceFormatStyle.currencyCode == product.priceFormatStyle.currencyCode,
+                  current.subscription?.subscriptionPeriod == product.subscription?.subscriptionPeriod,
+                  current.subscription?.introductoryOffer == product.subscription?.introductoryOffer else {
+                if !Task.isCancelled { refreshCatalog() }
+                throw CatalogError.changed
+            }
+            return .direct { purchase(current) }
+        }, failure: failure)
     }
 
     /// Fresh data is required both on the way in and on confirmation. Never
@@ -73,12 +111,11 @@ public final class SubscriptionCheckout: ObservableObject {
         productID: String,
         terms: String,
         storefront: @escaping @MainActor () async -> String?,
-        quote: @escaping @MainActor () async throws -> Quote,
-        otherStorefront: @escaping @MainActor (String) -> Void,
+        quote: @escaping @MainActor (String) async throws -> Quote,
         failure: @escaping @MainActor (String) -> Void
     ) {
         guard review == nil, !checking, submission == nil else { return }
-        submit = { [weak self] in
+        submit = { [weak self] presenter in
             guard let self else { return }
             let previous = self.review
             self.checking = true
@@ -96,22 +133,14 @@ public final class SubscriptionCheckout: ObservableObject {
                     failure("Couldn’t check your App Store region. Check your connection and select a plan again.")
                     return
                 }
-                guard region == "GBR" else {
-                    if previous == nil {
-                        self.handOff(productID: productID, in: region)
-                        otherStorefront(region)
-                    } else {
-                        self.cancel()
-                        failure("Your App Store region changed. Please select a plan again.")
-                    }
+                if previous != nil, region != "GBR" {
+                    self.cancel()
+                    failure("Your App Store region changed. Please select a plan again.")
                     return
                 }
                 do {
-                    let fresh = try await quote()
+                    let fresh = try await quote(region)
                     guard !Task.isCancelled else { return }
-                    guard fresh.disclosure.productID == productID else {
-                        throw UKSubscriptionDisclosure.DisclosureError.unsupportedProduct
-                    }
                     let current = await storefront()
                     guard !Task.isCancelled else { return }
                     guard current == region else {
@@ -119,12 +148,24 @@ public final class SubscriptionCheckout: ObservableObject {
                         failure("Your App Store region changed. Please select a plan again.")
                         return
                     }
-                    if let previous, previous.disclosure == fresh.disclosure {
+                    switch fresh {
+                    case .direct(let purchase) where region != "GBR":
                         self.handOff(productID: productID, in: region)
-                        fresh.purchase()
-                    } else {
-                        self.review = Review(disclosure: fresh.disclosure, terms: terms, changed: previous != nil)
+                        purchase()
+                    case .uk(let disclosure, let purchase) where region == "GBR" && disclosure.productID == productID:
+                        if let previous, previous.disclosure == disclosure {
+                            self.handOff(productID: productID, in: region, presenter: presenter)
+                            purchase()
+                        } else {
+                            self.review = Review(disclosure: disclosure, terms: terms, changed: previous != nil)
+                        }
+                    default:
+                        throw UKSubscriptionDisclosure.DisclosureError.unsupportedProduct
                     }
+                } catch CatalogError.changed {
+                    guard !Task.isCancelled else { return }
+                    self.cancel()
+                    failure("The App Store offer changed. Check the updated price and select a plan again.")
                 } catch {
                     guard !Task.isCancelled else { return }
                     self.cancel()
@@ -132,6 +173,6 @@ public final class SubscriptionCheckout: ObservableObject {
                 }
             }
         }
-        submit?()
+        submit?(nil)
     }
 }

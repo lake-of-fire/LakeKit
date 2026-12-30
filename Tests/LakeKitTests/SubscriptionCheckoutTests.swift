@@ -15,16 +15,14 @@ final class SubscriptionCheckoutTests: XCTestCase {
     }
 
     private func request(_ checkout: SubscriptionCheckout, _ input: Input) {
-        checkout.begin(productID: "premium", terms: "Full terms", storefront: { input.region }, quote: {
+        checkout.begin(productID: "premium", terms: "Full terms", storefront: { input.region }, quote: { region in
+            if region != "GBR" { return .direct { input.purchases += 1 } }
             input.quotes += 1
             let disclosure = try UKSubscriptionDisclosure(
                 productID: input.quotedProductID, title: "Premium", price: input.price, currencyCode: "GBP",
                 unit: .month, value: 1, intro: nil, now: Date()
             )
-            return .init(disclosure: disclosure) { input.purchases += 1 }
-        }, otherStorefront: { region in
-            XCTAssertEqual(region, input.region)
-            input.purchases += 1
+            return .uk(disclosure) { input.purchases += 1 }
         }, failure: { input.errors.append($0) })
     }
 
@@ -60,6 +58,7 @@ final class SubscriptionCheckoutTests: XCTestCase {
         request(checkout, input)
         await checkout.validation?.value
         let old = try XCTUnwrap(checkout.submission)
+        XCTAssertNil(old.presenter)
         XCTAssertTrue(old.matches(productID: "premium", currentRegion: "JPN"))
         XCTAssertFalse(old.matches(productID: "student", currentRegion: "JPN"))
         XCTAssertFalse(old.matches(productID: "premium", currentRegion: "GBR"))
@@ -106,7 +105,10 @@ final class SubscriptionCheckoutTests: XCTestCase {
         XCTAssertEqual(input.quotes, 1)
         XCTAssertFalse(first.changed)
         input.price = 10
-        checkout.confirm(first.id)
+        checkout.confirm(first.id) { _, _ in
+            XCTFail("A changed quote must discard the original window action")
+            return .userCancelled
+        }
         await checkout.validation?.value
         let updated = try XCTUnwrap(checkout.review)
         XCTAssertTrue(updated.changed)
@@ -121,6 +123,7 @@ final class SubscriptionCheckoutTests: XCTestCase {
         checkout.confirm(updated.id)
         XCTAssertEqual(input.purchases, 1)
         XCTAssertEqual(input.quotes, 3)
+        XCTAssertNil(checkout.submission?.presenter)
     }
 
     func testCancelAndStorefrontChangeCannotSubmitOldReview() async throws {
@@ -145,18 +148,54 @@ final class SubscriptionCheckoutTests: XCTestCase {
         XCTAssertNil(checkout.review)
     }
 
+    func testClosingWindowDuringRevalidationRevokesOnlyThatReview() async throws {
+        let checkout = SubscriptionCheckout()
+        let input = Input()
+        checkout.begin(productID: "premium", terms: "Terms", storefront: { input.region }, quote: { [weak checkout] _ in
+            input.quotes += 1
+            if input.quotes == 2 {
+                let checkout = try XCTUnwrap(checkout)
+                let review = try XCTUnwrap(checkout.review)
+                await withCheckedContinuation { continuation in
+                    Task { @MainActor in
+                        checkout.reviewDisappeared(review.id)
+                        continuation.resume()
+                    }
+                }
+            }
+            let disclosure = try UKSubscriptionDisclosure(
+                productID: "premium", title: "Premium", price: 8, currencyCode: "GBP",
+                unit: .month, value: 1, intro: nil, now: Date()
+            )
+            return .uk(disclosure) { input.purchases += 1 }
+        }, failure: { input.errors.append($0) })
+        await checkout.validation?.value
+        let old = try XCTUnwrap(checkout.review)
+        checkout.confirm(old.id)
+        await checkout.validation?.value
+        XCTAssertEqual(input.quotes, 2)
+        XCTAssertNil(checkout.review)
+        request(checkout, input)
+        await checkout.validation?.value
+        checkout.reviewDisappeared(old.id)
+        XCTAssertNotNil(checkout.review)
+        XCTAssertNotEqual(checkout.review?.id, old.id)
+        XCTAssertNil(checkout.submission)
+        XCTAssertEqual(input.purchases, 0)
+        XCTAssertTrue(input.errors.isEmpty)
+    }
+
     func testStorefrontChangeDuringQuoteInvalidatesItBeforeDisplay() async {
         let checkout = SubscriptionCheckout()
         let input = Input()
-        checkout.begin(productID: "annual", terms: "Terms", storefront: { input.region }, quote: {
+        checkout.begin(productID: "annual", terms: "Terms", storefront: { input.region }, quote: { _ in
             input.region = "JPN"
             let disclosure = try UKSubscriptionDisclosure(
                 productID: "annual", title: "Premium", price: 40, currencyCode: "GBP",
                 unit: .year, value: 1, intro: nil, now: Date()
             )
-            return .init(disclosure: disclosure) { XCTFail("Stale quote was used") }
-        }, otherStorefront: { _ in XCTFail("Storefront change should require a fresh selection") },
-           failure: { input.errors.append($0) })
+            return .uk(disclosure) { XCTFail("Stale quote was used") }
+        }, failure: { input.errors.append($0) })
         await checkout.validation?.value
         XCTAssertNil(checkout.review)
         XCTAssertEqual(input.errors.count, 1)
@@ -186,9 +225,9 @@ final class SubscriptionCheckoutTests: XCTestCase {
         await first.validation?.value
         await second.validation?.value
         let review = try XCTUnwrap(first.review)
-        first.confirm(review.id)
+        first.confirm(review.id) { _, _ in .userCancelled }
         await first.validation?.value
-        XCTAssertNotNil(first.submission)
+        XCTAssertNotNil(first.submission?.presenter)
         XCTAssertNil(second.submission)
         XCTAssertNotNil(second.review)
         second.cancel()
@@ -209,12 +248,22 @@ final class SubscriptionCheckoutTests: XCTestCase {
         XCTAssertEqual(input.errors.count, 1)
     }
 
+    func testHistoricalExportDatesTheExactQuoteInLondonTime() async throws {
+        let date = try XCTUnwrap(ISO8601DateFormatter().date(from: "2027-06-01T23:30:00Z"))
+        let copy = SubscriptionTermsArchive.Copy(id: UUID(), date: date, text: "£7.99 today\n\nFull terms")
+        XCTAssertTrue(copy.documentText.contains("2 June 2027 at 00:30:00"))
+        XCTAssertTrue(copy.documentText.contains("This is not a receipt."))
+        XCTAssertTrue(copy.documentText.hasSuffix("\n\n" + copy.text))
+    }
+
     func testSavedTermsPreserveEachCopyIndependentlyOfCurrentPrice() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
         try SubscriptionTermsArchive.save("Your offer £7.99\nFull terms", directory: directory)
         try SubscriptionTermsArchive.save("Your offer £8.99\nNew terms", directory: directory)
+        try Data("incomplete".utf8).write(to: directory.appendingPathComponent("unreadable.json"))
         let copies = SubscriptionTermsArchive.load(directory: directory)
+        XCTAssertEqual(copies.count, 2)
         XCTAssertEqual(Set(copies.map(\.text)), ["Your offer £7.99\nFull terms", "Your offer £8.99\nNew terms"])
         XCTAssertEqual(Set(copies.map(\.id)).count, 2)
     }

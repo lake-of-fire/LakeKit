@@ -247,19 +247,11 @@ public class StoreViewModel: NSObject, ObservableObject {
                 return
             }
             purchaseError = nil
-            let id = storeKitProduct.id
-            checkout.begin(productID: id, terms: terms, storefront: { await Storefront.current?.countryCode }, quote: { [weak self, weak checkout] in
-                guard let product = try await Product.products(for: [id]).first, product.id == id else {
-                    throw UKSubscriptionDisclosure.DisclosureError.unsupportedProduct
-                }
-                let disclosure = try await UKSubscriptionDisclosure.load(product: product, now: Date())
-                return .init(disclosure: disclosure) { [weak self, weak checkout] in
-                    guard let self, let checkout else { return }
-                    self.startSubscription(product, checkout: checkout)
-                }
-            }, otherStorefront: { [weak self, weak checkout] _ in
+            checkout.begin(product: storeKitProduct, terms: terms, refreshCatalog: { [storeHelper = priceViewModel.storeHelper] in
+                storeHelper.refreshProductsFromAppStore(rebuildCaches: true)
+            }, purchase: { [weak self, weak checkout] product in
                 guard let self, let checkout else { return }
-                self.startSubscription(storeKitProduct, checkout: checkout)
+                self.startSubscription(product, checkout: checkout)
             }, failure: { [weak self] message in
                 self?.purchaseError = message
             })
@@ -329,12 +321,17 @@ public class StoreViewModel: NSObject, ObservableObject {
                 let report = checkout == nil ? originalReport : self.onSubscriptionPurchaseStarted?()
                 let appAccountToken = Self.getOrCreateAppAccountToken()
                 if let outcome = await self.purchaseSubscription(product, appAccountToken: appAccountToken,
-                                                                 expectedRegion: submission?.region) {
+                                                                 submission: submission) {
                     report?(outcome)
                 }
             }
         }
-        if !started, let submission { checkout?.finish(submission) }
+        if !started, let submission {
+            purchaseError = isPurchasePending(for: product.id)
+                ? "This subscription is already awaiting approval."
+                : "Another purchase is still being processed. Please try again when it finishes."
+            checkout?.finish(submission)
+        }
     }
 
     private func setPurchaseState(_ state: PurchaseState) {
@@ -374,36 +371,23 @@ public class StoreViewModel: NSObject, ObservableObject {
     /// Purchases an auto-renewable subscription directly through StoreKit 2 with explicit scene/window
     /// confirmation context (avoiding iOS 18 scene-lookup failures) and grants access before finishing.
     private func purchaseSubscription(_ product: Product, appAccountToken: UUID,
-                                      expectedRegion: String?) async -> SubscriptionPurchaseOutcome? {
+                                      submission: SubscriptionCheckout.Submission?) async -> SubscriptionPurchaseOutcome? {
         guard AppStore.canMakePayments else {
             setPurchaseState(.userCannotMakePayments)
             recordPurchaseOutcomeError(for: .userCannotMakePayments)
             return .failed
         }
         var options: Set<Product.PurchaseOption> = [.appAccountToken(appAccountToken)]
-        if let expectedRegion {
+        if let expectedRegion = submission?.region {
             options.insert(.onStorefrontChange { $0.countryCode == expectedRegion })
         }
         do {
             let result: Product.PurchaseResult
-            #if os(iOS)
-            if #available(iOS 17.0, *),
-               let scene = UIApplication.shared.connectedScenes.first(where: { $0.activationState == .foregroundActive }) as? UIWindowScene
-                ?? UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first {
-                result = try await product.purchase(confirmIn: scene, options: options)
+            if let presenter = submission?.presenter {
+                result = try await presenter(product, options)
             } else {
-                result = try await product.purchase(options: options)
+                result = try await purchaseFromActiveWindow(product, options: options)
             }
-            #elseif os(macOS)
-            if #available(macOS 15.2, *),
-               let window = NSApplication.shared.keyWindow ?? NSApplication.shared.mainWindow {
-                result = try await product.purchase(confirmIn: window, options: options)
-            } else {
-                result = try await product.purchase(options: options)
-            }
-            #else
-            result = try await product.purchase(options: options)
-            #endif
 
             guard !Task.isCancelled else { return nil }
             switch result {
@@ -448,6 +432,22 @@ public class StoreViewModel: NSObject, ObservableObject {
             let outcome = recordPurchaseThrownError(error)
             return Task.isCancelled ? nil : outcome
         }
+    }
+
+    private func purchaseFromActiveWindow(_ product: Product, options: Set<Product.PurchaseOption>) async throws -> Product.PurchaseResult {
+        #if os(iOS)
+        if #available(iOS 17.0, *),
+           let scene = UIApplication.shared.connectedScenes.first(where: { $0.activationState == .foregroundActive }) as? UIWindowScene
+            ?? UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first {
+            return try await product.purchase(confirmIn: scene, options: options)
+        }
+        #elseif os(macOS)
+        if #available(macOS 15.2, *),
+           let window = NSApplication.shared.keyWindow ?? NSApplication.shared.mainWindow {
+            return try await product.purchase(confirmIn: window, options: options)
+        }
+        #endif
+        return try await product.purchase(options: options)
     }
 
     private static func deliveredSubscriptionOutcome(for transaction: StoreKit.Transaction) -> SubscriptionPurchaseOutcome {

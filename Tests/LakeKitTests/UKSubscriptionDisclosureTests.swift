@@ -31,7 +31,7 @@ final class UKSubscriptionDisclosureTests: XCTestCase {
         XCTAssertTrue(terms.summary.contains("Every six months"))
         XCTAssertTrue(terms.summary.contains("14–30 days"))
         XCTAssertTrue(terms.summary.contains("24 hours"))
-        XCTAssertTrue(terms.summary.contains("14 days of the date on your subscription receipt"))
+        XCTAssertTrue(terms.summary.contains("from the day you subscribe until the end of the 14th day after that"))
         XCTAssertTrue(terms.summary.contains("Withdraw Transaction"))
         XCTAssertFalse(terms.summary.contains("annual renewal"))
         XCTAssertFalse(terms.summary.contains("first full-price"))
@@ -96,6 +96,16 @@ final class UKSubscriptionDisclosureTests: XCTestCase {
         XCTAssertEqual(terms, try quote())
         XCTAssertNotEqual(terms, try quote(id: "other"))
         XCTAssertNotEqual(terms, try quote(price: 8))
+    }
+
+    func testTrialDatesDependOnTheConfirmationDayInLondon() throws {
+        let trial = Intro(mode: .freeTrial, price: 0, unit: .week, value: 1, count: 1)
+        let before = try quote(intro: trial, date: "2027-03-28T22:59:59Z")
+        let after = try quote(intro: trial, date: "2027-03-28T23:00:00Z")
+        XCTAssertTrue(before.summary.contains("lasts 1 week from Apple confirmation"))
+        XCTAssertTrue(before.summary.contains("If you subscribe on 28 March 2027, it ends on 4 April 2027"))
+        XCTAssertTrue(after.summary.contains("If you subscribe on 29 March 2027, it ends on 5 April 2027"))
+        XCTAssertNotEqual(before, after)
     }
 
     func testUnsupportedTermsDoNotFallBackToAStandardPrice() {

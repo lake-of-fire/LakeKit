@@ -4,17 +4,25 @@ import UniformTypeIdentifiers
 /// Retain the exact pre-contract information on this device. Never rebuild it
 /// from current prices, the active Apple Account or a mutable web page.
 struct SubscriptionTermsArchive {
-    struct Copy: Identifiable, Codable {
+    struct Copy: Identifiable, Codable, Sendable {
         let id: UUID
         let date: Date
         let text: String
+
+        var documentText: String {
+            let formatter = DateFormatter()
+            formatter.locale = Locale(identifier: "en_GB")
+            formatter.timeZone = TimeZone(identifier: "Europe/London")
+            formatter.dateFormat = "d MMMM yyyy 'at' HH:mm:ss z"
+            return "Terms saved on \(formatter.string(from: date)) before Apple confirmation. This is not a receipt.\n\n" + text
+        }
     }
 
     static let didSave = Notification.Name("LakeKit.subscriptionTermsSaved")
 
     private static func directory() throws -> URL {
         try FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask,
-                                    appropriateFor: nil, create: true)
+                                    appropriateFor: nil, create: false)
             .appendingPathComponent("SubscriptionTerms", isDirectory: true)
     }
 
@@ -89,6 +97,7 @@ struct SubscriptionTermsView: View {
 public struct SubscriptionTermsHistoryButton: View {
     @State private var copies = [SubscriptionTermsArchive.Copy]()
     @State private var selected: SubscriptionTermsArchive.Copy?
+    @State private var revision = 0
 
     public init() {}
 
@@ -104,14 +113,18 @@ public struct SubscriptionTermsHistoryButton: View {
                     }
                 }
                 .padding(8)
-                .sheet(item: $selected) { copy in SubscriptionTermsView(text: copy.text) }
+                .sheet(item: $selected) { copy in SubscriptionTermsView(text: copy.documentText) }
             } else {
                 Color.clear.frame(width: 0, height: 0)
             }
         }
-        .onAppear { copies = SubscriptionTermsArchive.load() }
+        .task(id: revision) {
+            let saved = await Task.detached(priority: .utility) { SubscriptionTermsArchive.load() }.value
+            guard !Task.isCancelled else { return }
+            copies = saved
+        }
         .onReceive(NotificationCenter.default.publisher(for: SubscriptionTermsArchive.didSave)) { _ in
-            copies = SubscriptionTermsArchive.load()
+            revision += 1
         }
     }
 }

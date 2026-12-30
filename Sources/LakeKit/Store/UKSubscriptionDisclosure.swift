@@ -39,7 +39,7 @@ struct UKSubscriptionDisclosure: Equatable, Sendable {
         return ([header] + sections.map { "\($0.heading)\n\($0.text)" }).joined(separator: "\n\n")
     }
 
-    static func load(product: Product, now: Date) async throws -> Self {
+    static func load(product: Product) async throws -> Self {
         guard product.type == .autoRenewable, let info = product.subscription else {
             throw DisclosureError.unsupportedProduct
         }
@@ -53,7 +53,7 @@ struct UKSubscriptionDisclosure: Equatable, Sendable {
         return try Self(productID: product.id, title: product.displayName, price: product.price,
                         currencyCode: product.priceFormatStyle.currencyCode,
                         unit: info.subscriptionPeriod.unit, value: info.subscriptionPeriod.value,
-                        intro: intro, now: now)
+                        intro: intro, now: Date())
     }
 
     init(productID: String, title: String, price: Decimal, currencyCode: String,
@@ -82,7 +82,7 @@ struct UKSubscriptionDisclosure: Equatable, Sendable {
             let timing = try Self.timing(for: intro, regularUnit: unit, regularPrice: price, now: now)
             billing = trial ? "during your free trial" : "for the first \(period)"
             let equivalent = annual ? " (about \(Self.pounds(price / 12)) a month)" : ""
-            renewal = "Your \(trial ? "free trial" : "introductory price") ends on \(timing.end). Unless you cancel, you’ll pay \(recurring)\(equivalent) from then on. Apple may charge you from \(timing.charge)."
+            renewal = "Your \(trial ? "free trial" : "introductory price") lasts \(timing.duration) from Apple confirmation. If you subscribe on \(timing.start), it ends on \(timing.end) and Apple may charge you from \(timing.charge). Unless you cancel, you’ll pay \(recurring)\(equivalent) after the offer ends."
             reminders = "Apple sends a reminder \(timing.window) days before the deadline to avoid the first full-price payment. " + reminders
             subscribeTitle = trial ? "Start free trial, then \(recurring)" : "Subscribe for \(amountDue) \(billing)"
         } else {
@@ -91,7 +91,7 @@ struct UKSubscriptionDisclosure: Equatable, Sendable {
             subscribeTitle = "Subscribe for \(recurring)"
         }
 
-        var withdrawal = "You can withdraw for a full refund within 14 days of the date on your subscription receipt."
+        var withdrawal = "You can withdraw for a full refund from the day you subscribe until the end of the 14th day after that."
         if annual || intro != nil {
             var events: [String] = []
             if intro != nil { events.append(trial ? "your free trial ends" : "your introductory price ends") }
@@ -101,8 +101,8 @@ struct UKSubscriptionDisclosure: Equatable, Sendable {
         withdrawal += " In Apple Account → Purchase History, select the subscription and choose Withdraw Transaction. See the full terms for details."
 
         let payment = trial
-            ? "Nothing is due today. Apple bills your Apple Account payment method if you continue after the trial."
-            : "Apple charges your Apple Account payment method today."
+            ? "Nothing is due when you sign up. Apple bills your Apple Account payment method if you continue after the trial."
+            : "Apple charges your Apple Account payment method when you subscribe."
         sections = [
             Section(heading: "Payment", text: "\(payment) Your minimum total is \(amountDue). You can cancel at any time."),
             Section(heading: "Automatic renewal", text: renewal + " Prices may rise if the cost of providing the service increases. Apple will email you at least 30 days in advance. You can cancel before the change."),
@@ -119,7 +119,7 @@ struct UKSubscriptionDisclosure: Equatable, Sendable {
     /// Only quote offers for which Apple specifies a reminder window. The UK
     /// terms currently omit offers longer than one week but shorter than a month.
     private static func timing(for offer: Intro, regularUnit: Product.SubscriptionPeriod.Unit,
-                               regularPrice: Decimal, now: Date) throws -> (end: String, charge: String, window: String) {
+                               regularPrice: Decimal, now: Date) throws -> (duration: String, start: String, end: String, charge: String, window: String) {
         guard offer.count == 1, offer.value > 0 else { throw DisclosureError.unsupportedOffer }
         if offer.mode == .payAsYouGo {
             guard offer.unit == regularUnit, offer.value == 1, offer.price > 0, offer.price < regularPrice else {
@@ -130,19 +130,24 @@ struct UKSubscriptionDisclosure: Equatable, Sendable {
         }
 
         let component: Calendar.Component
+        let unit: String
         let window: String
         switch offer.unit {
         case .day where offer.value <= 7:
             component = .day
+            unit = "day"
             window = "1–2"
         case .week where offer.value == 1:
             component = .weekOfYear
+            unit = "week"
             window = "1–2"
         case .month:
             component = .month
+            unit = "month"
             window = "20–30"
         case .year:
             component = .year
+            unit = "year"
             window = "20–30"
         default:
             throw DisclosureError.unsupportedOffer
@@ -159,6 +164,8 @@ struct UKSubscriptionDisclosure: Equatable, Sendable {
         formatter.calendar = calendar
         formatter.timeZone = uk
         formatter.dateFormat = "d MMMM yyyy"
-        return (formatter.string(from: end), formatter.string(from: end.addingTimeInterval(-86400)), window)
+        let duration = "\(offer.value) \(unit)\(offer.value == 1 ? "" : "s")"
+        return (duration, formatter.string(from: now), formatter.string(from: end),
+                formatter.string(from: end.addingTimeInterval(-86400)), window)
     }
 }

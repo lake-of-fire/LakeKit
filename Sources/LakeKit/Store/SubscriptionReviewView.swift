@@ -1,5 +1,6 @@
 import SwiftUI
 import StoreHelper
+import StoreKit
 
 struct SubscriptionReviewView: View {
     @ObservedObject var checkout: SubscriptionCheckout
@@ -13,6 +14,7 @@ struct SubscriptionReviewView: View {
     var body: some View {
         if let review = checkout.review {
             let info = review.disclosure
+            let pending = store.isPurchasePending(for: info.productID)
             VStack(spacing: 0) {
                 HStack {
                     Text("Review subscription").font(.headline).accessibilityAddTraits(.isHeader)
@@ -53,16 +55,20 @@ struct SubscriptionReviewView: View {
                             .disabled(checkout.checking || submitting)
                         Text("A copy of these terms will be saved on this device in Account settings when you continue to Apple. The copy doesn’t confirm a purchase.")
                             .font(.footnote).foregroundColor(.secondary)
-                        Button {
-                            checkout.confirm(review.id)
-                        } label: {
-                            HStack {
-                                if checkout.checking || submitting { ProgressView() }
-                                Text(info.subscribeTitle).bold().fixedSize(horizontal: false, vertical: true)
-                            }.frame(maxWidth: .infinity).padding(.vertical, 6)
+                        let label = HStack {
+                            if checkout.checking || submitting { ProgressView() }
+                            Text(pending ? "Awaiting approval" : info.subscribeTitle)
+                                .bold().fixedSize(horizontal: false, vertical: true)
+                        }.frame(maxWidth: .infinity).padding(.vertical, 6)
+                        Group {
+                            if #available(iOS 17.0, macOS 14.0, *) {
+                                ReviewPurchaseButton(checkout: checkout, reviewID: review.id, label: label)
+                            } else {
+                                Button { checkout.confirm(review.id) } label: { label }
+                            }
                         }
                         .buttonStyle(.borderedProminent)
-                        .disabled(busy)
+                        .disabled(busy || pending)
                         .accessibilityIdentifier("SubscriptionReview.Subscribe")
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -70,6 +76,10 @@ struct SubscriptionReviewView: View {
                 }.id(review.id)
             }
             .interactiveDismissDisabled(submitting)
+            .onDisappear {
+                // Presenting full terms can temporarily cover the review on iPhone.
+                if !showingTerms { checkout.reviewDisappeared(review.id) }
+            }
             .sheet(isPresented: $showingTerms) {
                 SubscriptionTermsView(text: review.fullText)
             }
@@ -77,5 +87,23 @@ struct SubscriptionReviewView: View {
             .frame(minWidth: 420, idealWidth: 500, minHeight: 400, idealHeight: 640)
 #endif
         }
+    }
+}
+
+/// Capture the action from this sheet so switching windows during validation
+/// cannot redirect Apple's purchase confirmation to a different paywall.
+@available(iOS 17.0, macOS 14.0, *)
+private struct ReviewPurchaseButton<Label: View>: View {
+    @Environment(\.purchase) private var purchase
+    let checkout: SubscriptionCheckout
+    let reviewID: UUID
+    let label: Label
+
+    var body: some View {
+        Button {
+            checkout.confirm(reviewID) { [purchase] product, options in
+                try await purchase(product, options: options)
+            }
+        } label: { label }
     }
 }
