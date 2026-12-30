@@ -47,6 +47,7 @@ public class StoreViewModel: NSObject, ObservableObject {
     @Published public private(set) var entitlementState: SubscriptionEntitlementState = .checking
     @Published public var restorePurchasesError: String?
     @Published public var purchaseError: String?
+    @Published private(set) var subscriptionOfferRevision = 0
     
     @Published public private(set) var isRestoringPurchases = false
     
@@ -109,6 +110,17 @@ public class StoreViewModel: NSObject, ObservableObject {
         if externalEntitlementState == .active { return .active }
         if externalRefreshPending { return .checking }
         return externalEntitlementState
+    }
+
+    /// A review may outlive the ownership check that enabled its plan card.
+    /// Ignore our own in-progress purchase lock when rechecking before StoreKit.
+    var subscriptionPurchaseAllowed: Bool {
+        !isRestoringPurchases && SubscriptionPurchasePolicy.presentationState(
+            entitlementState: entitlementState,
+            appleEntitlementState: effectiveAppleEntitlementState,
+            externalEntitlementState: effectiveExternalEntitlementState,
+            purchaseState: .notPurchased
+        ) == .notPurchased
     }
     private let additionalSubscriptionProductIDs: Set<String>
     // Compatibility snapshots are outputs of fenced reconciliation, never authority
@@ -235,7 +247,7 @@ public class StoreViewModel: NSObject, ObservableObject {
     
     @MainActor
     public func purchase(storeProduct: StoreProduct, storeKitProduct: Product, priceViewModel: PriceViewModel,
-                         checkout: SubscriptionCheckout? = nil) {
+                         checkout: SubscriptionCheckout? = nil, displayedOffer: Product.SubscriptionOffer? = nil) {
         guard storeProduct.filterPurchase(storeProduct) else { return }
         if storeKitProduct.type == .autoRenewable {
             guard let terms = ukSubscriptionTerms else {
@@ -246,12 +258,18 @@ public class StoreViewModel: NSObject, ObservableObject {
                 purchaseError = "Please open the subscription screen and select a plan."
                 return
             }
+            guard subscriptionPurchaseAllowed else {
+                purchaseError = "Check your subscription status before trying again."
+                return
+            }
             purchaseError = nil
-            checkout.begin(product: storeKitProduct, terms: terms, refreshCatalog: { [storeHelper = priceViewModel.storeHelper] in
+            checkout.begin(product: storeKitProduct, terms: terms, prerequisite: { [weak self] in
+                await self?.satisfyingPrerequisite() ?? false
+            }, refreshCatalog: { [storeHelper = priceViewModel.storeHelper] in
                 storeHelper.refreshProductsFromAppStore(rebuildCaches: true)
             }, purchase: { [weak self, weak checkout] product in
                 guard let self, let checkout else { return }
-                self.startSubscription(product, checkout: checkout)
+                self.startSubscription(product, checkout: checkout, displayedOffer: displayedOffer)
             }, failure: { [weak self] message in
                 self?.purchaseError = message
             })
@@ -286,7 +304,8 @@ public class StoreViewModel: NSObject, ObservableObject {
         }
     }
 
-    private func startSubscription(_ product: Product, checkout: SubscriptionCheckout? = nil) {
+    private func startSubscription(_ product: Product, checkout: SubscriptionCheckout? = nil,
+                                   displayedOffer: Product.SubscriptionOffer? = nil) {
         let submission = checkout?.submission
         guard ukSubscriptionTerms == nil || submission != nil else { return }
         let started = admitPurchase(productID: product.id) {
@@ -294,10 +313,23 @@ public class StoreViewModel: NSObject, ObservableObject {
             return {
                 defer { if let submission { checkout?.finish(submission) } }
                 if let submission {
+                    guard !Task.isCancelled, checkout?.submission?.id == submission.id else { return }
+                    let offerMatches = await submission.matchesOffer(for: product, displayedOffer: displayedOffer)
+                    guard !Task.isCancelled, checkout?.submission?.id == submission.id else { return }
+                    guard offerMatches else {
+                        self.subscriptionOfferRevision += 1
+                        self.purchaseError = "Your offer changed. Check the updated price and select a plan again."
+                        return
+                    }
+                    // A storefront update can arrive during eligibility lookup.
+                    // Sample it last and recheck authority after this final suspension.
                     let currentRegion = await Storefront.current?.countryCode
                     guard !Task.isCancelled, checkout?.submission?.id == submission.id else { return }
+                    guard self.subscriptionPurchaseAllowed else {
+                        self.purchaseError = "Your subscription status changed. Check your access before trying again."
+                        return
+                    }
                     guard submission.matches(productID: product.id, currentRegion: currentRegion),
-                          !self.isSubscribed, !self.isRestoringPurchases,
                           (self.products + self.studentProducts).contains(where: {
                               $0.selectedProduct(pendingReferralCode: self.pendingReferralCode).id == product.id
                           }) else {

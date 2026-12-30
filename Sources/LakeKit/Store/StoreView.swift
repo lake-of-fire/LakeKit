@@ -1026,13 +1026,14 @@ public struct StoreView: View {
             storeProductVersions: storeProductVersions,
             purchaseState: $storeViewModel.purchaseState,
             maxWidth: maxWidth
-        ) { storeProduct, product in
+        ) { storeProduct, product, displayedOffer in
             guard isPresented else { return }
             storeViewModel.purchase(
                 storeProduct: storeProduct,
                 storeKitProduct: product,
                 priceViewModel: priceViewModel,
-                checkout: checkout
+                checkout: checkout,
+                displayedOffer: displayedOffer
             )
         }
         .disabled(checkout.checking)

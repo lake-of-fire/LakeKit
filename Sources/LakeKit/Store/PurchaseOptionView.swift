@@ -10,7 +10,12 @@ public struct PurchaseOptionView: View {
     public let storeProductVersions: StoreProductVersions
     @Binding public var purchaseState: PurchaseState
     public let maxWidth: CGFloat
-    public let action: ((StoreProduct, Product) -> Void)
+    let select: (StoreProduct, Product, Product.SubscriptionOffer?) -> Void
+
+    /// An invocation outside the card has no displayed introductory price.
+    public var action: (StoreProduct, Product) -> Void {
+        { storeProduct, product in select(storeProduct, product, nil) }
+    }
     
     @AppStorage("pendingReferralCode") private var pendingReferralCode: String?
     
@@ -33,8 +38,9 @@ public struct PurchaseOptionView: View {
                 symbolName: storeProduct.iconSymbolName,
                 buyTitle: storeProduct.buyButtonTitle,
                 maxWidth: maxWidth,
-                action: action
+                action: select
             )
+            .id(product)
         }
     }
 }
@@ -98,7 +104,7 @@ fileprivate struct PurchaseOptionVersionView: View {
     public let symbolName: String
     public let buyTitle: String?
     public let maxWidth: CGFloat
-    public let action: ((StoreProduct, Product) -> Void)
+    let action: (StoreProduct, Product, Product.SubscriptionOffer?) -> Void
     
     @AppStorage("pendingReferralCode") private var pendingReferralCode: String?
     
@@ -119,9 +125,9 @@ fileprivate struct PurchaseOptionVersionView: View {
     @State private var isPresentingICloudIssue = false
     
     @EnvironmentObject private var storeHelper: StoreHelper
-    @State private var prePurchaseSubInfo: PrePurchaseSubscriptionInfo?
+    @State private var availableOffer: Product.SubscriptionOffer?
     @State private var canMakePayments: Bool = false
-    @State private var offerSubtitle: String?
+    @State private var selectionTask: Task<Void, Never>?
 
     init(
         storeViewModel: StoreViewModel,
@@ -134,7 +140,7 @@ fileprivate struct PurchaseOptionVersionView: View {
         symbolName: String,
         buyTitle: String?,
         maxWidth: CGFloat,
-        action: @escaping ((StoreProduct, Product) -> Void)
+        action: @escaping (StoreProduct, Product, Product.SubscriptionOffer?) -> Void
     ) {
         self.storeViewModel = storeViewModel
         self.product = product
@@ -149,20 +155,6 @@ fileprivate struct PurchaseOptionVersionView: View {
         self.action = action
     }
     
-    /// The eligible introductory or promotional offer for this product, if any.
-    private var availableOffer: SubscriptionOfferInfo? {
-        guard product.type == .autoRenewable, let info = prePurchaseSubInfo else { return nil }
-        // Promotional offers take precedence.
-        if info.promotionalOffersEligible, let promo = info.promotionalOffers.first {
-            return promo
-        }
-        // Fall back to an introductory offer if the user is eligible.
-        if info.introductoryOfferEligible, let intro = info.introductoryOffer {
-            return intro
-        }
-        return nil
-    }
-    
     /// `true` when the current offer represents an actual price discount
     /// (i.e. it is *not* just a free‑trial period).
     private var hasDiscountedPrice: Bool {
@@ -172,7 +164,7 @@ fileprivate struct PurchaseOptionVersionView: View {
     
     /// Price string shown most prominently (discounted price if applicable).
     private var displayPrice: String {
-        if hasDiscountedPrice, let offerPrice = availableOffer?.offerPrice {
+        if hasDiscountedPrice, let offerPrice = availableOffer?.displayPrice {
             return offerPrice
         }
         return product.displayPrice
@@ -180,8 +172,11 @@ fileprivate struct PurchaseOptionVersionView: View {
     
     private var displayPriceType: String {
         if product.type == .autoRenewable {
-            // TODO: Support promos if needed
-            guard let renewalPeriod = prePurchaseSubInfo?.subscriptionPeriod else { return "" }
+            guard let renewalPeriod = product.subscription?.subscriptionPeriod else { return "" }
+            if hasDiscountedPrice, let offer = availableOffer,
+               offer.paymentMode == .payUpFront || offer.period != renewalPeriod {
+                return "for \(periodText(offer.period, product: product))"
+            }
             var renewalString = "per "
             if renewalPeriod.value > 1 {
                 renewalString += renewalPeriod.value.formatted() + " "
@@ -447,7 +442,7 @@ fileprivate struct PurchaseOptionVersionView: View {
         //        .frame(maxWidth: maxWidth)
         //        .buttonBorderShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
         //        .buttonStyle(.borderless)
-        .disabled(!canMakePayments || presentationState == .purchased || presentationState == .unknown || isPurchaseActive)
+        .disabled(!canMakePayments || selectionTask != nil || presentationState == .purchased || presentationState == .unknown || isPurchaseActive)
         //        .overlay(
         //            RoundedRectangle(cornerRadius: 12)
         //                .inset(by: 5) // inset value should be same as lineWidth in .stroke
@@ -457,22 +452,17 @@ fileprivate struct PurchaseOptionVersionView: View {
         //        .clipped()
         //        .buttonBorderShape(.roundedRectangle)
         //        .border(Color.accentColor, width: 2)
-        // A storefront refresh can replace the product without changing its ID.
-        .task(id: product) { @MainActor in
-            prePurchaseSubInfo = nil
-            offerSubtitle = nil
+        .task(id: storeViewModel.subscriptionOfferRevision) { @MainActor in
+            canMakePayments = false
+            let offer = await product.subscription?.automaticIntroductoryOffer
+            guard !Task.isCancelled else { return }
+            availableOffer = offer
             canMakePayments = AppStore.canMakePayments
-            
             await refreshNonSubscriptionPurchaseState()
-            
-            if presentationState != .purchased {
-                // Offer metadata must never change the shared purchase activity.
-                let priceViewModel = PriceViewModel(storeHelper: storeHelper, purchaseState: .constant(purchaseState))
-                let info = await priceViewModel.getPrePurchaseSubscriptionInfo(productId: product.id)
-                guard !Task.isCancelled, let info else { return }
-                prePurchaseSubInfo = info
-                offerSubtitle = createOfferDisplay(product: product, prePurchaseSubInfo: info)
-            }
+        }
+        .onDisappear {
+            selectionTask?.cancel()
+            selectionTask = nil
         }
         .onChange(of: storeHelper.purchasedProducts) { _ in
             Task { @MainActor in
@@ -503,78 +493,22 @@ fileprivate struct PurchaseOptionVersionView: View {
         purchaseState = isPurchased ? .purchased : .notPurchased
     }
     
-    private func createOfferDisplay(
-        product: Product,
-        prePurchaseSubInfo: PrePurchaseSubscriptionInfo
-    ) -> String? {
-        guard let offer = availableOffer, let sub = product.subscription else {
-            return nil
-        }
-        if prePurchaseSubInfo.promotionalOffersEligible, !prePurchaseSubInfo.promotionalOffers.isEmpty, let promoOffer = sub.promotionalOffers.first {
-            return createOfferDisplay(
-                for: promoOffer.paymentMode,
-                product: product,
-                price: promoOffer.displayPrice,
-                period: promoOffer.period,
-                periodCount: promoOffer.periodCount,
-                offerType: promoOffer.type
-            )
-        } else if prePurchaseSubInfo.introductoryOfferEligible, let introOffer = product.subscription?.introductoryOffer {
-            return createOfferDisplay(
-                for: introOffer.paymentMode,
-                product: product,
-                price: introOffer.displayPrice,
-                period: introOffer.period,
-                periodCount: introOffer.periodCount,
-                offerType: introOffer.type
-            )
-        }
-        return nil
-    }
-    
-    private func createOfferDisplay(
-        for paymentMode: Product.SubscriptionOffer.PaymentMode,
-        product: Product,
-        price: String,
-        period: Product.SubscriptionPeriod,
-        periodCount: Int,
-        offerType: Product.SubscriptionOffer.OfferType
-    ) -> String? {
-        guard let sub = product.subscription else { return nil }
-        let offer = sub.promotionalOffers
-        
-        switch paymentMode {
+    private var offerSubtitle: String? {
+        guard let offer = availableOffer, let subscription = product.subscription else { return nil }
+        let renewal = "\(product.displayPrice) every \(periodText(subscription.subscriptionPeriod, product: product))"
+        switch offer.paymentMode {
         case .payAsYouGo:
-            return "for the \(periodCount == 1 ? "first" : "first \(periodCount)") \(periodUnitText(period.unit, product: product)) and then \(product.displayPrice) per \(periodUnitText(period.unit, product: product)) after that"
+            let payments = offer.periodCount == 1 ? "First payment" : "First \(offer.periodCount) payments"
+            return "\(payments), then \(renewal)"
         case .payUpFront:
-            let result = "by paying up-front for the \(periodCount == 1 ? "first" : "first \(periodCount)") \(periodUnitText(period.unit, product: product)) and then \(product.displayPrice) per \(periodUnitText(period.unit, product: product)) after that"
-            return "\(periodText(period, product: product)) at\n \(offerType == .introductory ? "an introductory" : "a promotional") price of\n \(price)"
+            return "Paid up front, then \(renewal)"
         case .freeTrial:
-            return "\(periodText(period, product: product))\n\(offerType == .introductory ? "free trial" : "promotional period at no charge")"
+            return "Free for \(periodText(offer.period, product: product)), then \(renewal)"
         default:
             return nil
         }
     }
-    
-    // Forked from StoreHelper
-    private func periodUnitText(_ unit: Product.SubscriptionPeriod.Unit, product: Product) -> String {
-        if #available(iOS 16.0, macOS 13.0, tvOS 16.0, watchOS 9.0, visionOS 1.0, *) {
-            let format = product.subscriptionPeriodUnitFormatStyle.locale(.current)
-            return unit.formatted(format)
-        } else if #available(iOS 15.4, macOS 12.3, tvOS 15.4, watchOS 8.6, *) {
-            return unit.localizedDescription
-        } else {
-            switch unit {
-            case .day:          return "day"
-            case .week:         return "week"
-            case .month:        return "month"
-            case .year:         return "year"
-            @unknown default:   return "unknown"
-            }
-        }
-    }
-    
-    // Forked from StoreHelper
+
     private func periodText(_ period: Product.SubscriptionPeriod, product: Product) -> String {
         var format = product.subscriptionPeriodFormatStyle
         format.style = .wide
@@ -583,11 +517,29 @@ fileprivate struct PurchaseOptionVersionView: View {
     }
     
     func submitAction() {
-        Task {
-            guard await storeViewModel.satisfyingPrerequisite() else { return }
+        guard selectionTask == nil, canMakePayments else { return }
+        let displayed = availableOffer
+        if product.type == .autoRenewable, storeViewModel.ukSubscriptionTerms != nil {
+            // Reserve the paywall synchronously. The checkout owns the prerequisite
+            // and revalidation so another card cannot win a race between taps.
+            action(storeProduct, product, displayed)
+            return
+        }
+        selectionTask = Task { @MainActor in
+            defer { if !Task.isCancelled { selectionTask = nil } }
+            guard await storeViewModel.satisfyingPrerequisite(), !Task.isCancelled else { return }
+            if let subscription = product.subscription {
+                let current = await subscription.automaticIntroductoryOffer
+                guard !Task.isCancelled else { return }
+                guard current == displayed else {
+                    availableOffer = current
+                    storeViewModel.purchaseError = "Your offer changed. Check the updated price and select a plan again."
+                    return
+                }
+            }
             isPresentingICloudIssue = (product.type == .consumable) && !isICloudSyncActive && iCloudSyncStateSummary != .notStarted && iCloudSyncStateSummary != .succeeded
             if (product.type == .autoRenewable) || isICloudSyncActive {
-                action(storeProduct, product)
+                action(storeProduct, product, displayed)
             }
         }
     }

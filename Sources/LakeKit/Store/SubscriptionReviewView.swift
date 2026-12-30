@@ -15,6 +15,7 @@ struct SubscriptionReviewView: View {
         if let review = checkout.review {
             let info = review.disclosure
             let pending = store.isPurchasePending(for: info.productID)
+            let allowed = store.subscriptionPurchaseAllowed
             VStack(spacing: 0) {
                 HStack {
                     Text("Review subscription").font(.headline).accessibilityAddTraits(.isHeader)
@@ -55,6 +56,14 @@ struct SubscriptionReviewView: View {
                             .disabled(checkout.checking || submitting)
                         Text("A copy of these terms will be saved on this device in Account settings when you continue to Apple. The copy doesn’t confirm a purchase.")
                             .font(.footnote).foregroundColor(.secondary)
+                        if !allowed && !submitting && !pending {
+                            if store.effectiveAppleEntitlementState == .unavailable {
+                                Text("Apple couldn’t verify your subscription status. Close this review and try restoring purchases.")
+                                    .font(.callout)
+                            } else if !store.isSubscribed {
+                                ProgressView("Checking subscription status…")
+                            }
+                        }
                         let label = HStack {
                             if checkout.checking || submitting { ProgressView() }
                             Text(pending ? "Awaiting approval" : info.subscribeTitle)
@@ -68,7 +77,7 @@ struct SubscriptionReviewView: View {
                             }
                         }
                         .buttonStyle(.borderedProminent)
-                        .disabled(busy || pending)
+                        .disabled(busy || pending || !allowed)
                         .accessibilityIdentifier("SubscriptionReview.Subscribe")
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)

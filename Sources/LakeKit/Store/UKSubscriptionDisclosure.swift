@@ -43,10 +43,8 @@ struct UKSubscriptionDisclosure: Equatable, Sendable {
         guard product.type == .autoRenewable, let info = product.subscription else {
             throw DisclosureError.unsupportedProduct
         }
-        // StoreKit applies an eligible introductory offer automatically. Promotional
-        // offers require an explicit purchase option, which this checkout never supplies.
         var intro: Intro?
-        if let offer = info.introductoryOffer, await info.isEligibleForIntroOffer {
+        if let offer = await info.automaticIntroductoryOffer {
             intro = Intro(mode: offer.paymentMode, price: offer.price, unit: offer.period.unit,
                           value: offer.period.value, count: offer.periodCount)
         }

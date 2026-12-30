@@ -51,6 +51,37 @@ final class SubscriptionCheckoutTests: XCTestCase {
         XCTAssertEqual(input.purchases, 0)
     }
 
+    func testPrerequisiteReservesAllPlansAndIsCancelledWithThePaywall() async throws {
+        let checkout = SubscriptionCheckout()
+        let otherPlan = Input()
+        var checks = 0
+        checkout.begin(productID: "annual", terms: "Terms", prerequisite: {
+            checks += 1
+            // The prerequisite can still be pending when a second card is tapped.
+            self.request(checkout, otherPlan)
+            checkout.cancel()
+            return true
+        }, storefront: {
+            XCTFail("A dismissed selection must not read the storefront")
+            return "GBR"
+        }, quote: { _ in
+            XCTFail("A dismissed selection must not fetch an offer")
+            throw CancellationError()
+        }, failure: { XCTFail($0) })
+        XCTAssertTrue(checkout.checking)
+        let original = try XCTUnwrap(checkout.validation)
+        request(checkout, otherPlan)
+        await original.value
+        XCTAssertEqual(checks, 1)
+        XCTAssertEqual(otherPlan.quotes, 0)
+        XCTAssertFalse(checkout.checking)
+        XCTAssertNil(checkout.submission)
+        request(checkout, otherPlan)
+        await checkout.validation?.value
+        XCTAssertEqual(otherPlan.quotes, 1)
+        XCTAssertNotNil(checkout.review)
+    }
+
     func testDirectHandoffIsScopedToRegionAndDismissedPaywall() async throws {
         let checkout = SubscriptionCheckout()
         let input = Input()

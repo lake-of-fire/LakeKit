@@ -2,6 +2,17 @@ import Foundation
 import Combine
 import StoreKit
 
+extension Product.SubscriptionInfo {
+    /// This checkout never supplies a signed promotional-offer purchase option.
+    /// Only an eligible introductory offer will be applied automatically by Apple.
+    var automaticIntroductoryOffer: Product.SubscriptionOffer? {
+        get async {
+            guard let introductoryOffer, await isEligibleForIntroOffer else { return nil }
+            return introductoryOffer
+        }
+    }
+}
+
 /// One instance per paywall. A quote never grants purchase authority to another
 /// window or a subsequent presentation of the same product.
 @MainActor
@@ -29,6 +40,19 @@ public final class SubscriptionCheckout: ObservableObject {
             guard self.productID == productID, currentRegion == region else { return false }
             if region == "GBR" { return review?.disclosure.productID == productID }
             return review == nil
+        }
+
+        /// Eligibility belongs to the Apple Account and can change even when
+        /// the product's catalog metadata is identical. Check before the final
+        /// storefront read and before archiving terms or starting a payment.
+        func matchesOffer(for product: Product, displayedOffer: Product.SubscriptionOffer?) async -> Bool {
+            guard product.id == productID, let subscription = product.subscription else { return false }
+            if let review {
+                let current = try? await UKSubscriptionDisclosure.load(product: product)
+                return current == review.disclosure
+            }
+            let current = await subscription.automaticIntroductoryOffer
+            return current == displayedOffer
         }
     }
 
@@ -79,12 +103,13 @@ public final class SubscriptionCheckout: ObservableObject {
 
     func begin(
         product: Product, terms: String,
+        prerequisite: @escaping @MainActor () async -> Bool = { true },
         refreshCatalog: @escaping @MainActor () -> Void,
         purchase: @escaping @MainActor (Product) -> Void,
         failure: @escaping @MainActor (String) -> Void
     ) {
         let id = product.id
-        begin(productID: id, terms: terms, storefront: { await Storefront.current?.countryCode }, quote: { region in
+        begin(productID: id, terms: terms, prerequisite: prerequisite, storefront: { await Storefront.current?.countryCode }, quote: { region in
             guard let current = try await Product.products(for: [id]).first, current.id == id else {
                 throw UKSubscriptionDisclosure.DisclosureError.unsupportedProduct
             }
@@ -110,6 +135,7 @@ public final class SubscriptionCheckout: ObservableObject {
     func begin(
         productID: String,
         terms: String,
+        prerequisite: @escaping @MainActor () async -> Bool = { true },
         storefront: @escaping @MainActor () async -> String?,
         quote: @escaping @MainActor (String) async throws -> Quote,
         failure: @escaping @MainActor (String) -> Void
@@ -124,6 +150,15 @@ public final class SubscriptionCheckout: ObservableObject {
                     if !Task.isCancelled {
                         self?.checking = false
                         self?.validation = nil
+                    }
+                }
+                guard !Task.isCancelled else { return }
+                if previous == nil {
+                    let allowed = await prerequisite()
+                    guard !Task.isCancelled else { return }
+                    guard allowed else {
+                        self?.cancel()
+                        return
                     }
                 }
                 let region = await storefront()

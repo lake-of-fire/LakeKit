@@ -921,6 +921,44 @@ final class SubscriptionEntitlementTests: XCTestCase {
     }
 
     @MainActor
+    func testReviewCannotPurchaseDuringOwnershipChangesOrAppleFailure() async {
+        await withModel { model in
+            XCTAssertFalse(model.subscriptionPurchaseAllowed)
+            await model.reconcileEntitlements()
+            XCTAssertTrue(model.subscriptionPurchaseAllowed)
+
+            // A confirmation already holds the purchase lock when the final
+            // storefront read suspends. It must still observe entitlement changes.
+            model.purchaseState = .inProgress
+            XCTAssertTrue(model.subscriptionPurchaseAllowed)
+            let started = EntitlementTestGate<Void>()
+            let release = EntitlementTestGate<Void>()
+            model.entitlementClient.current = {
+                started.open(())
+                await release.wait()
+                throw FixtureError.offline
+            }
+            let refresh = Task { @MainActor in await model.reconcileEntitlements() }
+            await started.wait()
+            XCTAssertFalse(model.subscriptionPurchaseAllowed)
+            release.open(())
+            await refresh.value
+            XCTAssertFalse(model.subscriptionPurchaseAllowed)
+
+            model.entitlementClient.current = { [] }
+            model.isSubscribedFromElsewhereCallback = { _ in throw FixtureError.offline }
+            await model.reconcileEntitlements()
+            XCTAssertTrue(model.subscriptionPurchaseAllowed)
+            model.invalidateExternalSubscription()
+            XCTAssertFalse(model.subscriptionPurchaseAllowed)
+            model.resumeExternalSubscription()
+            model.isSubscribedFromElsewhereCallback = { _ in true }
+            await model.reconcileEntitlements()
+            XCTAssertFalse(model.subscriptionPurchaseAllowed)
+        }
+    }
+
+    @MainActor
     func testExternalOutageKeepsApplePurchaseEnabledWhilePreventingDoublePurchase() async {
         await withModel { model in
             model.entitlementClient.current = { [] }
