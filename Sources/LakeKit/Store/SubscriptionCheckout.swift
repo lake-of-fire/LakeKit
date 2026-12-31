@@ -13,6 +13,16 @@ extension Product.SubscriptionInfo {
     }
 }
 
+private extension Product {
+    func hasSameSubscriptionTerms(as quoted: Product) -> Bool {
+        id == quoted.id && type == .autoRenewable && quoted.type == .autoRenewable
+            && price == quoted.price
+            && priceFormatStyle.currencyCode == quoted.priceFormatStyle.currencyCode
+            && subscription?.subscriptionPeriod == quoted.subscription?.subscriptionPeriod
+            && subscription?.introductoryOffer == quoted.subscription?.introductoryOffer
+    }
+}
+
 /// One instance per paywall. A quote never grants purchase authority to another
 /// window or a subsequent presentation of the same product.
 @MainActor
@@ -42,17 +52,20 @@ public final class SubscriptionCheckout: ObservableObject {
             return review == nil
         }
 
-        /// Eligibility belongs to the Apple Account and can change even when
-        /// the product's catalog metadata is identical. Check before the final
-        /// storefront read and before archiving terms or starting a payment.
-        func matchesOffer(for product: Product, displayedOffer: Product.SubscriptionOffer?) async -> Bool {
-            guard product.id == productID, let subscription = product.subscription else { return false }
+        /// Ownership lookup can suspend after confirmation. Re-fetch the
+        /// catalog entry and pass only the revalidated product to StoreKit.
+        @MainActor
+        func revalidatedProduct(for quoted: Product, displayedOffer: Product.SubscriptionOffer?) async throws -> Product? {
+            guard quoted.id == productID,
+                  let fresh = try await Product.products(for: [productID]).first,
+                  !Task.isCancelled, fresh.hasSameSubscriptionTerms(as: quoted),
+                  let subscription = fresh.subscription else { return nil }
             if let review {
-                let current = try? await UKSubscriptionDisclosure.load(product: product)
-                return current == review.disclosure
+                let current = try await UKSubscriptionDisclosure.load(product: fresh)
+                return current == review.disclosure ? fresh : nil
             }
             let current = await subscription.automaticIntroductoryOffer
-            return current == displayedOffer
+            return current == displayedOffer ? fresh : nil
         }
     }
 
@@ -119,10 +132,7 @@ public final class SubscriptionCheckout: ObservableObject {
             }
             // A storefront update can arrive before the displayed tiles refresh.
             // A direct purchase has no review step to correct a stale price.
-            guard current.type == .autoRenewable, current.price == product.price,
-                  current.priceFormatStyle.currencyCode == product.priceFormatStyle.currencyCode,
-                  current.subscription?.subscriptionPeriod == product.subscription?.subscriptionPeriod,
-                  current.subscription?.introductoryOffer == product.subscription?.introductoryOffer else {
+            guard current.hasSameSubscriptionTerms(as: product) else {
                 if !Task.isCancelled { refreshCatalog() }
                 throw CatalogError.changed
             }

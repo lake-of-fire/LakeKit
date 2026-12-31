@@ -267,13 +267,15 @@ public class StoreViewModel: NSObject, ObservableObject {
                 return
             }
             purchaseError = nil
+            let refreshCatalog: @MainActor () -> Void = { [storeHelper = priceViewModel.storeHelper] in
+                storeHelper.refreshProductsFromAppStore(rebuildCaches: true)
+            }
             checkout.begin(product: storeKitProduct, terms: terms, prerequisite: { [weak self] in
                 await self?.satisfyingPrerequisite() ?? false
-            }, refreshCatalog: { [storeHelper = priceViewModel.storeHelper] in
-                storeHelper.refreshProductsFromAppStore(rebuildCaches: true)
-            }, purchase: { [weak self, weak checkout] product in
+            }, refreshCatalog: refreshCatalog, purchase: { [weak self, weak checkout] product in
                 guard let self, let checkout else { return }
-                self.startSubscription(product, checkout: checkout, displayedOffer: displayedOffer)
+                self.startSubscription(product, checkout: checkout, displayedOffer: displayedOffer,
+                                       refreshCatalog: refreshCatalog)
             }, failure: { [weak self] message in
                 self?.purchaseError = message
             })
@@ -309,13 +311,15 @@ public class StoreViewModel: NSObject, ObservableObject {
     }
 
     private func startSubscription(_ product: Product, checkout: SubscriptionCheckout? = nil,
-                                   displayedOffer: Product.SubscriptionOffer? = nil) {
+                                   displayedOffer: Product.SubscriptionOffer? = nil,
+                                   refreshCatalog: @escaping @MainActor () -> Void = {}) {
         let submission = checkout?.submission
         guard ukSubscriptionTerms == nil || submission != nil else { return }
         let started = admitPurchase(productID: product.id) {
             let originalReport = checkout == nil ? self.onSubscriptionPurchaseStarted?() : nil
             return {
                 defer { if let submission { checkout?.finish(submission) } }
+                var paymentProduct = product
                 if let submission {
                     guard !Task.isCancelled, checkout?.submission?.id == submission.id else { return false }
                     let ownershipAllowed = await self.revalidateAppleOwnershipForPurchase()
@@ -324,13 +328,22 @@ public class StoreViewModel: NSObject, ObservableObject {
                         self.purchaseError = "Your subscription status changed. Check your access before trying again."
                         return false
                     }
-                    let offerMatches = await submission.matchesOffer(for: product, displayedOffer: displayedOffer)
+                    let refreshed: Product?
+                    do {
+                        refreshed = try await submission.revalidatedProduct(for: product, displayedOffer: displayedOffer)
+                    } catch {
+                        guard !Task.isCancelled, checkout?.submission?.id == submission.id else { return false }
+                        self.purchaseError = "Couldn’t confirm the current subscription terms. Please select a plan again."
+                        return false
+                    }
                     guard !Task.isCancelled, checkout?.submission?.id == submission.id else { return false }
-                    guard offerMatches else {
+                    guard let refreshed else {
+                        refreshCatalog()
                         self.subscriptionOfferRevision += 1
                         self.purchaseError = "Your offer changed. Check the updated price and select a plan again."
                         return false
                     }
+                    paymentProduct = refreshed
                     // A storefront update can arrive during eligibility lookup.
                     // Sample it last and recheck authority after this final suspension.
                     let currentRegion = await Storefront.current?.countryCode
@@ -362,7 +375,7 @@ public class StoreViewModel: NSObject, ObservableObject {
                 }
                 let report = checkout == nil ? originalReport : self.onSubscriptionPurchaseStarted?()
                 let appAccountToken = Self.getOrCreateAppAccountToken()
-                if let outcome = await self.purchaseSubscription(product, appAccountToken: appAccountToken,
+                if let outcome = await self.purchaseSubscription(paymentProduct, appAccountToken: appAccountToken,
                                                                  submission: submission) {
                     report?(outcome)
                 }

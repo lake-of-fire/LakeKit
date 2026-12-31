@@ -702,6 +702,13 @@ public struct StoreView: View {
 
                 entitlementUnavailableBanner
                 purchaseErrorBanner
+                    .id("purchase-error")
+                    .onChange(of: checkout.review == nil ? storeViewModel.purchaseError : nil) { message in
+                        // Student plans are below the main error banner. Wait
+                        // until the review releases the paywall before scrolling.
+                        guard message != nil, !storeViewModel.isSubscribed else { return }
+                        scrollValue.scrollTo("purchase-error", anchor: .top)
+                    }
                 
                 purchaseOptionsOrFallback(
                     storeProductVersions: storeViewModel.products,
