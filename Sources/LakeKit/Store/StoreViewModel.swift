@@ -46,6 +46,7 @@ public class StoreViewModel: NSObject, ObservableObject {
     public var isInitialized: Bool { entitlementState != .checking }
     @Published public private(set) var entitlementState: SubscriptionEntitlementState = .checking
     @Published public var restorePurchasesError: String?
+    @Published private(set) var subscriptionOfferRevision = 0
     
     @Published public private(set) var isRestoringPurchases = false
     
@@ -60,6 +61,7 @@ public class StoreViewModel: NSObject, ObservableObject {
     @Published public var headline: String
     @Published public var subheadline: String
     public let purchaseEnvironmentNotice: String?
+    let ukSubscriptionTerms: String?
     @Published public var productGroupHeading: String
     @Published public var productGroupSubtitle: String?
     @Published public var freeTierExplanation: String?
@@ -85,6 +87,7 @@ public class StoreViewModel: NSObject, ObservableObject {
     // Internal read access lets regression tests join obsolete workers after
     // releasing their providers. UI callers use reconcileEntitlements().
     private(set) var subscriptionRefreshTask: Task<Void, Never>?
+    private var subscriptionBoundaryTask: Task<Void, Never>?
     private var subscriptionMonitorTask: Task<Void, Never>?
     private(set) var externalSubscriptionTask: Task<Void, Never>?
     private var externalSubscriptionTimeoutTask: Task<Void, Never>?
@@ -92,6 +95,7 @@ public class StoreViewModel: NSObject, ObservableObject {
         try await Task.sleep(nanoseconds: 15_000_000_000)
     }
     private var restorePurchasesTask: Task<String?, Never>?
+    private var admittingPurchase = false
     private(set) var purchaseTask: Task<Void, Never>?
     private var externalAccountObservation: AnyCancellable?
     @Published public private(set) var externalEntitlementState: SubscriptionEntitlementState = .inactive
@@ -122,12 +126,26 @@ public class StoreViewModel: NSObject, ObservableObject {
     public var effectiveExternalEntitlementState: SubscriptionEntitlementState {
         externalRefreshPending && externalEntitlementState != .active ? .checking : externalEntitlementState
     }
+
+    /// A review may outlive the ownership check that enabled its plan card.
+    /// Ignore our own in-progress purchase lock when rechecking before StoreKit.
+    var subscriptionPurchaseAllowed: Bool {
+        !isRestoringPurchases && SubscriptionPurchasePolicy.presentationState(
+            entitlementState: entitlementState,
+            appleEntitlementState: effectiveAppleEntitlementState,
+            externalEntitlementState: effectiveExternalEntitlementState,
+            purchaseState: .notPurchased
+        ) == .notPurchased
+    }
     private let additionalSubscriptionProductIDs: Set<String>
     // Compatibility snapshots are outputs of fenced reconciliation, never authority
     // for a fresh model or a replacement account.
     private let subscriptionDefaults: UserDefaults
     var entitlementClient = SubscriptionEntitlementClient.live
-    var deliveryRetryDelaysNanoseconds: [UInt64] = [200_000_000, 500_000_000]
+    // A verified purchase update can precede its current-entitlements row
+    // by over a second. Keep the early reads and one bounded later check.
+    static let deliveryRetrySchedule: [UInt64] = [200_000_000, 500_000_000, 1_500_000_000]
+    var deliveryRetryDelaysNanoseconds = StoreViewModel.deliveryRetrySchedule
     private var verifiedAppleTransactionIDs: Set<UInt64> = []
     private var unfinishedSweepGeneration: UInt64?
 
@@ -152,6 +170,7 @@ public class StoreViewModel: NSObject, ObservableObject {
         headline: String,
         subheadline: String,
         purchaseEnvironmentNotice: String? = nil,
+        ukSubscriptionTerms: String? = nil,
         productGroupHeading: String,
         productGroupSubtitle: String?,
         freeTierExplanation: String? = nil,
@@ -180,6 +199,7 @@ public class StoreViewModel: NSObject, ObservableObject {
         self.headline = headline
         self.subheadline = subheadline
         self.purchaseEnvironmentNotice = purchaseEnvironmentNotice
+        self.ukSubscriptionTerms = ukSubscriptionTerms
         self.productGroupHeading = productGroupHeading
         self.productGroupSubtitle = productGroupSubtitle
         self.freeTierExplanation = freeTierExplanation
@@ -228,72 +248,230 @@ public class StoreViewModel: NSObject, ObservableObject {
     }
     
     @MainActor
-    public func purchase(storeProduct: StoreProduct, storeKitProduct: Product, priceViewModel: PriceViewModel) {
-        let isSubscription = storeKitProduct.type == .autoRenewable
-        if isSubscription {
-            guard subscriptionProductIDs.contains(storeKitProduct.id),
-                  subscriptionPurchasePresentation(for: storeKitProduct.id, purchaseState: purchaseState) == .notPurchased
-            else { return }
-        }
+    public func purchase(
+        storeProduct: StoreProduct,
+        storeKitProduct: Product,
+        priceViewModel: PriceViewModel,
+        checkout: SubscriptionCheckout? = nil,
+        displayedOffer: Product.SubscriptionOffer? = nil
+    ) {
         guard storeProduct.id == storeKitProduct.id, storeProduct.filterPurchase(storeProduct) else { return }
-        performPurchase(
-            productID: storeKitProduct.id,
-            reportSubscriptionStarted: isSubscription
-        ) {
-            let options: Set<Product.PurchaseOption> = [.appAccountToken(Self.getOrCreateAppAccountToken())]
-            guard isSubscription else {
-                // StoreHelper still handles consumable delivery and its Keychain inventory.
-                await priceViewModel.purchase(product: storeKitProduct, options: options)
-                return .result(priceViewModel.purchaseState)
+        if storeKitProduct.type == .autoRenewable {
+            guard subscriptionProductIDs.contains(storeKitProduct.id) else { return }
+            guard let terms = ukSubscriptionTerms else {
+                guard subscriptionPurchasePresentation(for: storeKitProduct.id, purchaseState: purchaseState) == .notPurchased else { return }
+                startSubscription(storeKitProduct)
+                return
             }
-            guard AppStore.canMakePayments else { return .result(.userCannotMakePayments) }
-            let result: Product.PurchaseResult
-#if os(iOS)
-            if #available(iOS 17.0, *),
-               let scene = UIApplication.shared.connectedScenes.first(where: { $0.activationState == .foregroundActive }) as? UIWindowScene
-                ?? UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first {
-                result = try await storeKitProduct.purchase(confirmIn: scene, options: options)
-            } else {
-                result = try await storeKitProduct.purchase(options: options)
+            guard let checkout else {
+                purchaseError = "Please open the subscription screen and select a plan."
+                return
             }
-#elseif os(macOS)
-            if #available(macOS 15.2, *),
-               let window = NSApplication.shared.keyWindow ?? NSApplication.shared.mainWindow {
-                result = try await storeKitProduct.purchase(confirmIn: window, options: options)
-            } else {
-                result = try await storeKitProduct.purchase(options: options)
+            guard subscriptionPurchaseAllowed else {
+                purchaseError = "Check your subscription status before trying again."
+                return
             }
-#elseif os(visionOS)
-            guard let scene = UIApplication.shared.connectedScenes.first else { return .result(.failed) }
-            result = try await storeKitProduct.purchase(confirmIn: scene, options: options)
-#else
-            result = try await storeKitProduct.purchase(options: options)
-#endif
-
-            switch result {
-            case .success(.verified(let transaction)):
-                guard !Task.isCancelled else { return .result(.cancelled) }
-                self.recordVerifiedPurchase(
-                    productID: transaction.productID,
-                    transactionID: transaction.id,
-                    revoked: transaction.revocationDate != nil,
-                    upgraded: transaction.isUpgraded,
-                    expirationDate: transaction.expirationDate
+            purchaseError = nil
+            let refreshCatalog: @MainActor () -> Void = { [storeHelper = priceViewModel.storeHelper] in
+                storeHelper.refreshProductsFromAppStore(rebuildCaches: true)
+            }
+            checkout.begin(product: storeKitProduct, terms: terms, prerequisite: { [weak self] in
+                await self?.satisfyingPrerequisite() ?? false
+            }, refreshCatalog: refreshCatalog, purchase: { [weak self, weak checkout] product in
+                guard let self, let checkout else { return }
+                self.startSubscription(
+                    product,
+                    checkout: checkout,
+                    displayedOffer: displayedOffer,
+                    refreshCatalog: refreshCatalog
                 )
-                let deliveredOutcome = Self.deliveredSubscriptionOutcome(for: transaction)
-                return .verifiedSubscription(transactionID: transaction.id, outcome: deliveredOutcome) {
-                    await transaction.finish()
+            }, failure: { [weak self] message in
+                self?.purchaseError = message
+            })
+            return
+        }
+        performPurchase(productID: storeKitProduct.id) {
+            let options: Set<Product.PurchaseOption> = [.appAccountToken(Self.getOrCreateAppAccountToken())]
+            // StoreHelper still handles consumable delivery and its Keychain inventory.
+            await priceViewModel.purchase(product: storeKitProduct, options: options)
+            return .result(priceViewModel.purchaseState)
+        }
+    }
+
+    private func startSubscription(
+        _ product: Product,
+        checkout: SubscriptionCheckout? = nil,
+        displayedOffer: Product.SubscriptionOffer? = nil,
+        refreshCatalog: @escaping @MainActor () -> Void = {}
+    ) {
+        let submission = checkout?.submission
+        guard ukSubscriptionTerms == nil || submission != nil else { return }
+        let started = performPurchase(
+            productID: product.id,
+            reportSubscriptionStarted: checkout == nil
+        ) {
+            defer { if let submission { checkout?.finish(submission) } }
+            var paymentProduct = product
+            if let submission {
+                guard !Task.isCancelled, checkout?.submission?.id == submission.id else { return .aborted }
+                let ownershipAllowed = await self.revalidateAppleOwnershipForPurchase()
+                guard !Task.isCancelled, checkout?.submission?.id == submission.id else { return .aborted }
+                guard ownershipAllowed else {
+                    self.purchaseError = "Your subscription status changed. Check your access before trying again."
+                    return .aborted
                 }
-            case .success(.unverified):
-                return .result(.failedVerification)
-            case .pending:
-                return .result(.pending)
-            case .userCancelled:
-                return .result(.cancelled)
-            @unknown default:
-                return .result(.unknown)
+                let refreshed: Product?
+                do {
+                    refreshed = try await submission.revalidatedProduct(for: product, displayedOffer: displayedOffer)
+                } catch {
+                    guard !Task.isCancelled, checkout?.submission?.id == submission.id else { return .aborted }
+                    self.purchaseError = "Couldn’t confirm the current subscription terms. Please select a plan again."
+                    return .aborted
+                }
+                guard !Task.isCancelled, checkout?.submission?.id == submission.id else { return .aborted }
+                guard let refreshed else {
+                    refreshCatalog()
+                    self.subscriptionOfferRevision += 1
+                    self.purchaseError = "Your offer changed. Check the updated price and select a plan again."
+                    return .aborted
+                }
+                paymentProduct = refreshed
+                // A storefront update can arrive during eligibility lookup.
+                // Sample it last and recheck authority after this final suspension.
+                let currentStorefront = await Storefront.current
+                guard !Task.isCancelled, checkout?.submission?.id == submission.id else { return .aborted }
+                guard self.subscriptionPurchaseAllowed else {
+                    self.purchaseError = "Your subscription status changed. Check your access before trying again."
+                    return .aborted
+                }
+                guard submission.matches(productID: product.id, currentRegion: currentStorefront?.countryCode),
+                      SubscriptionCheckout.catalogMatchesStorefront(
+                        refreshed,
+                        region: submission.region,
+                        storefront: currentStorefront
+                      ),
+                      (self.products + self.studentProducts).contains(where: {
+                          $0.selectedProduct(pendingReferralCode: self.pendingReferralCode).id == product.id
+                      }) else {
+                    self.purchaseError = "The App Store or your plan changed. Please select a plan again."
+                    return .aborted
+                }
+                guard AppStore.canMakePayments else {
+                    self.purchaseState = .userCannotMakePayments
+                    self.recordPurchaseOutcomeError(for: .userCannotMakePayments)
+                    return .aborted
+                }
+                if let review = submission.review {
+                    do {
+                        try SubscriptionTermsArchive.save(review.fullText)
+                    } catch {
+                        self.purchaseError = "Couldn’t save your subscription terms. Check your available storage and try again."
+                        return .aborted
+                    }
+                }
+            }
+            let deferredReport = checkout == nil ? nil : self.onSubscriptionPurchaseStarted?()
+            let appAccountToken = Self.getOrCreateAppAccountToken()
+            do {
+                return try await self.purchaseSubscription(
+                    paymentProduct,
+                    appAccountToken: appAccountToken,
+                    submission: submission,
+                    report: deferredReport
+                )
+            } catch {
+                guard !Task.isCancelled else { return .aborted }
+                if Self.isUserCancelledStoreError(error) {
+                    return .result(.cancelled, report: deferredReport)
+                }
+                self.purchaseState = .failed
+                self.recordPurchaseOutcomeError(for: .failed)
+                let message = error.localizedDescription.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !message.isEmpty { self.purchaseError = message }
+                deferredReport?(.failed)
+                await self.reconcileEntitlements(waitForExternal: false)
+                return .aborted
             }
         }
+        if !started, let submission {
+            purchaseError = isPurchasePending(for: product.id)
+                ? "This subscription is already awaiting approval."
+                : "Another purchase is still being processed. Please try again when it finishes."
+            checkout?.finish(submission)
+        }
+    }
+
+    private func purchaseSubscription(
+        _ product: Product,
+        appAccountToken: UUID,
+        submission: SubscriptionCheckout.Submission?,
+        report: SubscriptionPurchaseCompletion?
+    ) async throws -> PurchaseOutcome {
+        guard AppStore.canMakePayments else {
+            return .result(.userCannotMakePayments, report: report)
+        }
+        var options: Set<Product.PurchaseOption> = [.appAccountToken(appAccountToken)]
+        if let expectedRegion = submission?.region {
+            options.insert(.onStorefrontChange { $0.countryCode == expectedRegion })
+        }
+        let result: Product.PurchaseResult?
+        if let presenter = submission?.presenter {
+            result = try await presenter(product, options)
+        } else {
+            result = try await purchaseFromActiveWindow(product, options: options)
+        }
+        guard let result else {
+            return .result(.failed, report: report)
+        }
+        switch result {
+        case .success(.verified(let transaction)):
+            guard !Task.isCancelled else { return .result(.cancelled, report: report) }
+            self.recordVerifiedPurchase(
+                productID: transaction.productID,
+                transactionID: transaction.id,
+                revoked: transaction.revocationDate != nil,
+                upgraded: transaction.isUpgraded,
+                expirationDate: transaction.expirationDate
+            )
+            let deliveredOutcome = Self.deliveredSubscriptionOutcome(for: transaction)
+            return .verifiedSubscription(
+                transactionID: transaction.id,
+                outcome: deliveredOutcome,
+                report: report
+            ) {
+                await transaction.finish()
+            }
+        case .success(.unverified):
+            return .result(.failedVerification, report: report)
+        case .pending:
+            return .result(.pending, report: report)
+        case .userCancelled:
+            return .result(.cancelled, report: report)
+        @unknown default:
+            return .result(.unknown, report: report)
+        }
+    }
+
+    private func purchaseFromActiveWindow(
+        _ product: Product,
+        options: Set<Product.PurchaseOption>
+    ) async throws -> Product.PurchaseResult? {
+#if os(iOS)
+        if #available(iOS 17.0, *),
+           let scene = UIApplication.shared.connectedScenes.first(where: { $0.activationState == .foregroundActive }) as? UIWindowScene
+            ?? UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first {
+            return try await product.purchase(confirmIn: scene, options: options)
+        }
+#elseif os(macOS)
+        if #available(macOS 15.2, *),
+           let window = NSApplication.shared.keyWindow ?? NSApplication.shared.mainWindow {
+            return try await product.purchase(confirmIn: window, options: options)
+        }
+#elseif os(visionOS)
+        guard let scene = UIApplication.shared.connectedScenes.first else { return nil }
+        return try await product.purchase(confirmIn: scene, options: options)
+#endif
+        return try await product.purchase(options: options)
     }
 
     private static func deliveredSubscriptionOutcome(for transaction: StoreKit.Transaction) -> SubscriptionPurchaseOutcome {
@@ -310,9 +488,11 @@ public class StoreViewModel: NSObject, ObservableObject {
         case verifiedSubscription(
             transactionID: UInt64,
             outcome: SubscriptionPurchaseOutcome? = nil,
+            report: SubscriptionPurchaseCompletion? = nil,
             finish: @MainActor () async -> Void
         )
-        case result(PurchaseState)
+        case result(PurchaseState, report: SubscriptionPurchaseCompletion? = nil)
+        case aborted
     }
 
     /// Admit one purchase operation at a time, including taps whose async
@@ -325,19 +505,25 @@ public class StoreViewModel: NSObject, ObservableObject {
         reportSubscriptionStarted: Bool = false,
         _ operation: @escaping @MainActor () async throws -> PurchaseOutcome
     ) -> Bool {
-        guard purchaseTask == nil, purchaseState != .inProgress else { return false }
+        guard !admittingPurchase, purchaseTask == nil, purchaseState != .inProgress else { return false }
         if let productID {
             guard !isPurchasePending(for: productID) else { return false }
         } else if hasPendingPurchase {
             return false
         }
+        // Published properties notify observers synchronously, before the new
+        // value is visible. Reserve admission before notifying any observer.
+        admittingPurchase = true
+        defer { admittingPurchase = false }
         purchaseGeneration &+= 1
         let report = reportSubscriptionStarted ? onSubscriptionPurchaseStarted?() : nil
-        purchaseTask = Task { @MainActor [weak self] in
-            guard let self else { return }
+        purchaseError = nil
+        purchaseState = .inProgress
+        // An accepted purchase must outlive the sheet that presented it.
+        purchaseTask = Task { @MainActor [self] in
             defer {
-                if purchaseState == .inProgress { purchaseState = .unknown }
-                purchaseTask = nil
+                if self.purchaseState == .inProgress { self.purchaseState = .unknown }
+                self.purchaseTask = nil
             }
             let outcome: PurchaseOutcome
             do {
@@ -347,45 +533,47 @@ public class StoreViewModel: NSObject, ObservableObject {
                 if Self.isUserCancelledStoreError(error) {
                     outcome = .result(.cancelled)
                 } else {
-                    purchaseState = .failed
+                    self.purchaseState = .failed
                     let message = error.localizedDescription.trimmingCharacters(in: .whitespacesAndNewlines)
-                    recordPurchaseOutcomeError(for: .failed)
-                    if !message.isEmpty { purchaseError = message }
+                    self.recordPurchaseOutcomeError(for: .failed)
+                    if !message.isEmpty { self.purchaseError = message }
                     report?(.failed)
-                    await reconcileEntitlements(waitForExternal: false)
+                    await self.reconcileEntitlements(waitForExternal: false)
                     return
                 }
             }
             guard !Task.isCancelled else { return }
             switch outcome {
-            case .verifiedSubscription(let transactionID, let deliveredOutcome, let finish):
+            case .aborted:
+                return
+            case .verifiedSubscription(let transactionID, let deliveredOutcome, let reportOverride, let finish):
+                let completion = reportOverride ?? report
                 // Deliver only after a fresh Apple snapshot confirms this transaction.
-                await reconcileAppleDelivery(transactionID: transactionID)
+                await self.reconcileAppleDelivery(transactionID: transactionID)
                 guard !Task.isCancelled else { return }
-                guard hasDeliveredAppleTransaction(transactionID) || hasActiveVerifiedPurchaseGrace(for: transactionID) else {
-                    purchaseState = .failedVerification
-                    recordPurchaseOutcomeError(for: .failedVerification)
-                    report?(.failed)
+                guard self.hasDeliveredAppleTransaction(transactionID) || self.hasActiveVerifiedPurchaseGrace(for: transactionID) else {
+                    self.purchaseState = .failedVerification
+                    self.recordPurchaseOutcomeError(for: .failedVerification)
+                    completion?(.failed)
                     return
                 }
-                purchaseError = nil
-                purchaseState = .purchased
+                self.purchaseError = nil
+                self.purchaseState = .purchased
                 await finish()
-                report?(deliveredOutcome ?? .verifiedUnknown)
-            case .result(let state):
+                completion?(deliveredOutcome ?? .verifiedUnknown)
+            case .result(let state, let reportOverride):
+                let completion = reportOverride ?? report
                 if state == .pending, let productID {
-                    pendingPurchaseProductIDs.insert(productID)
+                    self.pendingPurchaseProductIDs.insert(productID)
                 }
-                purchaseState = state
-                recordPurchaseOutcomeError(for: state)
+                self.purchaseState = state
+                self.recordPurchaseOutcomeError(for: state)
                 if let mapped = Self.subscriptionOutcome(for: state) {
-                    report?(mapped)
+                    completion?(mapped)
                 }
-                await reconcileEntitlements(waitForExternal: false)
+                await self.reconcileEntitlements(waitForExternal: false)
             }
         }
-        purchaseError = nil
-        purchaseState = .inProgress
         return true
     }
 
@@ -422,6 +610,11 @@ public class StoreViewModel: NSObject, ObservableObject {
             graceDeadline: currentDate.addingTimeInterval(verifiedPurchaseGraceInterval),
             supersededGeneration: appleRefreshPending ? subscriptionRefreshGeneration : nil
         )
+        if pendingPurchaseProductIDs.remove(productID) != nil,
+           purchaseState == .pending,
+           pendingPurchaseProductIDs.isEmpty {
+            purchaseState = .purchased
+        }
         appleEntitlementState = .active
         publishCombinedEntitlementState()
         return true
@@ -473,6 +666,7 @@ public class StoreViewModel: NSObject, ObservableObject {
 
     deinit {
         subscriptionRefreshTask?.cancel()
+        subscriptionBoundaryTask?.cancel()
         externalSubscriptionTask?.cancel()
         externalSubscriptionTimeoutTask?.cancel()
         subscriptionMonitorTask?.cancel()
@@ -572,6 +766,13 @@ public class StoreViewModel: NSObject, ObservableObject {
         if !appleRefreshPending {
             await subscriptionRefreshTask?.value
         }
+    }
+
+    /// Sample the current StoreKit entitlement through the shared generation fence.
+    /// Checkout does not prompt for App Store sync or restart the external account lookup.
+    func revalidateAppleOwnershipForPurchase() async -> Bool {
+        await reconcileEntitlements(waitForExternal: false, includeExternal: false)
+        return !Task.isCancelled && subscriptionPurchaseAllowed
     }
 
     // Another subscription, even for the same product, does not confirm delivery.
@@ -704,6 +905,28 @@ public class StoreViewModel: NSObject, ObservableObject {
         for waiter in waiters { waiter.resume() }
     }
 
+    private func scheduleSubscriptionRefresh(for entitlements: [SubscriptionEntitlement]) {
+        subscriptionBoundaryTask?.cancel()
+        subscriptionBoundaryTask = nil
+        let current = now()
+        guard let deadline = SubscriptionEntitlement.nextRefresh(
+            in: entitlements, recognizing: subscriptionProductIDs, after: current
+        ) else { return }
+
+        subscriptionBoundaryTask = Task { @MainActor [weak self] in
+            // Recompute wall time after sleep and avoid overflowing UInt64 on distant dates.
+            while let remaining = self.map({ deadline.timeIntervalSince($0.now()) }), remaining > 0 {
+                do {
+                    try await Task.sleep(nanoseconds: UInt64(min(remaining, 86_400) * 1_000_000_000))
+                } catch { return }
+            }
+            guard let self, !Task.isCancelled else { return }
+            self.subscriptionBoundaryTask = nil
+            guard !self.appleRefreshPending else { return }
+            await self.reconcileEntitlements(waitForExternal: false, includeExternal: false)
+        }
+    }
+
     private func readAppleEntitlements(generation: UInt64) async {
         var entitlements: [SubscriptionEntitlement]?
         var state: SubscriptionEntitlementState
@@ -748,6 +971,7 @@ public class StoreViewModel: NSObject, ObservableObject {
 #endif
         guard generation == subscriptionRefreshGeneration, !Task.isCancelled else { return }
         hadPriorPersistedSubscriptionHint = false
+        if let entitlements { scheduleSubscriptionRefresh(for: entitlements) }
         let productIDs = subscriptionProductIDs
         let recognizedEntitlements = (entitlements ?? []).filter { productIDs.contains($0.productID) }
         verifiedAppleTransactionIDs = Set(recognizedEntitlements.compactMap(\.verifiedTransactionID))

@@ -474,6 +474,15 @@ struct FreeTierDisclosureGroup<Content: View>: View {
 /// A pending entitlement can resolve to a subscriber and dismiss the sheet.
 struct PaywallImpression {
     private var reported = false
+    private var hasAppeared = false
+
+    /// A full-screen review can make the paywall disappear and reappear.
+    /// Only a new paywall presentation should reset errors.
+    mutating func beginPresentation() -> Bool {
+        guard !hasAppeared else { return false }
+        hasAppeared = true
+        return true
+    }
 
     mutating func shouldReport(isPresented: Bool, entitlement: SubscriptionEntitlementState) -> Bool {
         guard isPresented, entitlement == .inactive, !reported else { return false }
@@ -502,6 +511,7 @@ public struct StoreView: View {
     @State private var purchaseOptionsMaxHeight: CGFloat = 0
     @State private var isRetryingProducts = false
     @State private var impression = PaywallImpression()
+    @StateObject private var checkout = SubscriptionCheckout()
     
     public var productGridColumns: [GridItem] {
 #if os(iOS)
@@ -693,6 +703,13 @@ public struct StoreView: View {
                 
                 entitlementUnavailableBanner
                 purchaseErrorBanner
+                    .id("purchase-error")
+                    .onChange(of: checkout.review == nil ? storeViewModel.purchaseError : nil) { message in
+                        // Student plans are below the main error banner. Wait
+                        // until the review releases the paywall before scrolling.
+                        guard message != nil, !storeViewModel.isSubscribed else { return }
+                        scrollValue.scrollTo("purchase-error", anchor: .top)
+                    }
 
                 purchaseOptionsOrFallback(
                     storeProductVersions: storeViewModel.products,
@@ -939,6 +956,40 @@ public struct StoreView: View {
                 }
             }
         }
+        .sheet(isPresented: Binding(
+            get: { checkout.review != nil },
+            set: { if !$0 { checkout.cancel() } }
+        )) {
+            SubscriptionReviewView(checkout: checkout, store: storeViewModel)
+        }
+        .overlay {
+            if checkout.checking && checkout.review == nil {
+                VStack(spacing: 12) {
+                    ProgressView("Checking subscription…")
+                    Button("Cancel", role: .cancel) { checkout.cancel() }
+                }
+                .padding().background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
+            }
+        }
+        .task {
+            guard storeViewModel.ukSubscriptionTerms != nil else { return }
+            for await _ in Storefront.updates {
+                guard !Task.isCancelled else { return }
+                checkout.cancel()
+                retryLoadingProducts(rebuildCaches: true)
+            }
+        }
+        .onChange(of: pendingReferralCode) { _ in checkout.cancel() }
+        .onChange(of: isPresented) { presented in
+            if !presented {
+                checkout.cancel()
+                impression = PaywallImpression()
+            }
+        }
+        .onDisappear {
+            // A full-screen presentation can hide its presenting paywall.
+            if checkout.review == nil || !isPresented { checkout.cancel() }
+        }
         .onReceive(storeHelper.$products.dropFirst()) { _ in
             isRetryingProducts = false
         }
@@ -947,6 +998,7 @@ public struct StoreView: View {
         }
         .onAppear {
             reportPaywallIfEligible()
+            guard impression.beginPresentation() else { return }
             if !storeViewModel.isRestoringPurchases {
                 storeViewModel.restorePurchasesError = nil
             }
@@ -1002,13 +1054,17 @@ public struct StoreView: View {
             storeProductVersions: storeProductVersions,
             purchaseState: $storeViewModel.purchaseState,
             maxWidth: maxWidth
-        ) { storeProduct, product in
+        ) { storeProduct, product, displayedOffer in
+            guard isPresented else { return }
             storeViewModel.purchase(
                 storeProduct: storeProduct,
                 storeKitProduct: product,
-                priceViewModel: priceViewModel
+                priceViewModel: priceViewModel,
+                checkout: checkout,
+                displayedOffer: displayedOffer
             )
         }
+        .disabled(checkout.checking)
         //        .frame(maxWidth: productOptionFrameMaxWidth)
         //            .frame(maxHeight: .infinity)
         .fixedSize(horizontal: false, vertical: true)
