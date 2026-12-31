@@ -26,6 +26,18 @@ final class SubscriptionCheckoutTests: XCTestCase {
         }, failure: { input.errors.append($0) })
     }
 
+    func testDirectCatalogCannotCrossACurrencyOrStorefrontChange() {
+        func matches(_ current: String?, _ currency: String?, _ price: String) -> Bool {
+            SubscriptionCheckout.catalogMatchesStorefront(region: "USA", storefrontRegion: current,
+                                                           storefrontCurrency: currency, productCurrency: price)
+        }
+        XCTAssertFalse(matches("USA", "USD", "GBP"))
+        XCTAssertFalse(matches("GBR", "GBP", "GBP"))
+        XCTAssertFalse(matches(nil, nil, "USD"))
+        XCTAssertTrue(matches("USA", "USD", "USD"))
+        XCTAssertTrue(matches("USA", nil, "USD")) // Older systems lack storefront currency.
+    }
+
     func testOnlyUKReviewsAndUnresolvedRegionCanRetry() async {
         for region in ["USA", "JPN", "FRA", "IRL"] {
             let checkout = SubscriptionCheckout()

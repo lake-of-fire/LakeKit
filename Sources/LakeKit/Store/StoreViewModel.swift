@@ -131,7 +131,10 @@ public class StoreViewModel: NSObject, ObservableObject {
     // for a fresh model or a replacement account.
     private let subscriptionDefaults: UserDefaults
     var entitlementClient = SubscriptionEntitlementClient.live
-    var deliveryRetryDelaysNanoseconds: [UInt64] = [200_000_000, 500_000_000]
+    // A verified purchase update can precede its current-entitlements row
+    // by over a second. Keep the early reads and one bounded later check.
+    static let deliveryRetrySchedule: [UInt64] = [200_000_000, 500_000_000, 1_500_000_000]
+    var deliveryRetryDelaysNanoseconds = StoreViewModel.deliveryRetrySchedule
     private var verifiedAppleTransactionIDs: Set<UInt64> = []
     private var unfinishedSweepGeneration: UInt64?
     /// Bounded retries when StoreKit's local currentEntitlements cache lags briefly after AppStore.sync().
@@ -346,13 +349,15 @@ public class StoreViewModel: NSObject, ObservableObject {
                     paymentProduct = refreshed
                     // A storefront update can arrive during eligibility lookup.
                     // Sample it last and recheck authority after this final suspension.
-                    let currentRegion = await Storefront.current?.countryCode
+                    let currentStorefront = await Storefront.current
                     guard !Task.isCancelled, checkout?.submission?.id == submission.id else { return false }
                     guard self.subscriptionPurchaseAllowed else {
                         self.purchaseError = "Your subscription status changed. Check your access before trying again."
                         return false
                     }
-                    guard submission.matches(productID: product.id, currentRegion: currentRegion),
+                    guard submission.matches(productID: product.id, currentRegion: currentStorefront?.countryCode),
+                          SubscriptionCheckout.catalogMatchesStorefront(refreshed, region: submission.region,
+                                                                       storefront: currentStorefront),
                           (self.products + self.studentProducts).contains(where: {
                               $0.selectedProduct(pendingReferralCode: self.pendingReferralCode).id == product.id
                           }) else {

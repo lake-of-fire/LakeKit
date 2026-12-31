@@ -76,6 +76,25 @@ public final class SubscriptionCheckout: ObservableObject {
 
     private enum CatalogError: Error { case changed }
 
+    // When StoreKit updates a product before the storefront, a new GBP price
+    // must not silently take the previous storefront's direct payment path.
+    static func catalogMatchesStorefront(region: String, storefrontRegion: String?,
+                                         storefrontCurrency: String?, productCurrency: String) -> Bool {
+        guard region == storefrontRegion else { return false }
+        return storefrontCurrency.map { $0 == productCurrency } ?? true
+    }
+
+    static func catalogMatchesStorefront(_ product: Product, region: String, storefront: Storefront?) -> Bool {
+        let currency: String?
+        if #available(iOS 17, macOS 14, tvOS 17, watchOS 10, *) {
+            currency = storefront?.currency?.identifier
+        } else {
+            currency = nil
+        }
+        return catalogMatchesStorefront(region: region, storefrontRegion: storefront?.countryCode,
+                                        storefrontCurrency: currency, productCurrency: product.priceFormatStyle.currencyCode)
+    }
+
     @Published private(set) var review: Review?
     @Published private(set) var checking = false
     private(set) var validation: Task<Void, Never>?
@@ -132,7 +151,9 @@ public final class SubscriptionCheckout: ObservableObject {
             }
             // A storefront update can arrive before the displayed tiles refresh.
             // A direct purchase has no review step to correct a stale price.
-            guard current.hasSameSubscriptionTerms(as: product) else {
+            let currentStorefront = await Storefront.current
+            guard Self.catalogMatchesStorefront(current, region: region, storefront: currentStorefront),
+                  current.hasSameSubscriptionTerms(as: product) else {
                 if !Task.isCancelled { refreshCatalog() }
                 throw CatalogError.changed
             }
