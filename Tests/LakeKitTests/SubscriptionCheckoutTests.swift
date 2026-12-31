@@ -32,6 +32,7 @@ final class SubscriptionCheckoutTests: XCTestCase {
                                                            storefrontCurrency: currency, productCurrency: price)
         }
         XCTAssertFalse(matches("USA", "USD", "GBP"))
+        XCTAssertFalse(matches("USA", nil, "GBP"))
         XCTAssertFalse(matches("GBR", "GBP", "GBP"))
         XCTAssertFalse(matches(nil, nil, "USD"))
         XCTAssertTrue(matches("USA", "USD", "USD"))

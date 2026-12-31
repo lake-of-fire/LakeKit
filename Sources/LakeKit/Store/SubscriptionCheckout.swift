@@ -81,6 +81,9 @@ public final class SubscriptionCheckout: ObservableObject {
     static func catalogMatchesStorefront(region: String, storefrontRegion: String?,
                                          storefrontCurrency: String?, productCurrency: String) -> Bool {
         guard region == storefrontRegion else { return false }
+        // Older StoreKit versions lack currency. A US storefront paired
+        // with a UK quote is still a known conflict, even without that API.
+        if region == "USA", productCurrency == "GBP" { return false }
         return storefrontCurrency.map { $0 == productCurrency } ?? true
     }
 
@@ -136,12 +139,13 @@ public final class SubscriptionCheckout: ObservableObject {
     func begin(
         product: Product, terms: String,
         prerequisite: @escaping @MainActor () async -> Bool = { true },
+        storefront: @escaping @MainActor () async -> String? = { await Storefront.current?.countryCode },
         refreshCatalog: @escaping @MainActor () -> Void,
         purchase: @escaping @MainActor (Product) -> Void,
         failure: @escaping @MainActor (String) -> Void
     ) {
         let id = product.id
-        begin(productID: id, terms: terms, prerequisite: prerequisite, storefront: { await Storefront.current?.countryCode }, quote: { region in
+        begin(productID: id, terms: terms, prerequisite: prerequisite, storefront: storefront, quote: { region in
             guard let current = try await Product.products(for: [id]).first, current.id == id else {
                 throw UKSubscriptionDisclosure.DisclosureError.unsupportedProduct
             }
