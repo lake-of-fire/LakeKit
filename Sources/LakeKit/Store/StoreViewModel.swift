@@ -92,6 +92,7 @@ public class StoreViewModel: NSObject, ObservableObject {
     private var subscriptionMonitorTask: Task<Void, Never>?
     private(set) var externalSubscriptionTask: Task<Void, Never>?
     private var restorePurchasesTask: Task<String?, Never>?
+    private var admittingPurchase = false
     private(set) var purchaseTask: Task<Void, Never>?
     private var externalAccountObservation: AnyCancellable?
     @Published public private(set) var externalEntitlementState: SubscriptionEntitlementState = .inactive
@@ -571,7 +572,7 @@ public class StoreViewModel: NSObject, ObservableObject {
         productID: String?,
         prepareOperation: () -> (@MainActor () async -> Bool)
     ) -> Bool {
-        guard purchaseTask == nil, purchaseState != .inProgress else {
+        guard !admittingPurchase, purchaseTask == nil, purchaseState != .inProgress else {
             return false
         }
         if let productID {
@@ -579,11 +580,15 @@ public class StoreViewModel: NSObject, ObservableObject {
         } else if purchaseState == .pending || !pendingPurchaseProductIDs.isEmpty {
             return false
         }
+        // Published properties notify observers synchronously, before the new
+        // value is visible. Reserve admission before notifying any observer.
+        admittingPurchase = true
+        defer { admittingPurchase = false }
         purchaseError = nil
         purchaseState = .inProgress
         let operation = prepareOperation()
-        purchaseTask = Task { @MainActor [weak self] in
-            guard let self else { return }
+        // An accepted purchase must outlive the sheet that presented it.
+        purchaseTask = Task { @MainActor [self] in
             defer { self.purchaseTask = nil }
             let needsReconciliation = await operation()
             if self.purchaseState == .inProgress {

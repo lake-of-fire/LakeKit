@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 import StoreKit
 import XCTest
@@ -2029,10 +2030,40 @@ final class SubscriptionEntitlementTests: XCTestCase {
     }
 
     @MainActor
-    private func withModel(defaults: UserDefaults? = nil, _ body: @MainActor (StoreViewModel) async -> Void) async {
-        let suiteName = "LakeKit.SubscriptionEntitlementTests." + UUID().uuidString
-        let isolatedDefaults = defaults ?? UserDefaults(suiteName: suiteName)!
-        defer { if defaults == nil { isolatedDefaults.removePersistentDomain(forName: suiteName) } }
+    func testPublishedChangesCannotAdmitASecondPurchase() async {
+        await withModel { model in
+            var sawErrorClear = false
+            var sawStart = false
+            var sawCancellation = false
+            model.purchaseError = "Previous error"
+            let errorObserver = model.$purchaseError.dropFirst().sink { error in
+                guard error == nil, !sawErrorClear else { return }
+                sawErrorClear = true
+                XCTAssertFalse(model.performPurchase { XCTFail("Reentered while clearing the error") })
+            }
+            let stateObserver = model.$purchaseState.dropFirst().sink { state in
+                switch state {
+                case .inProgress where !sawStart: sawStart = true
+                case .cancelled where !sawCancellation: sawCancellation = true
+                default: return
+                }
+                XCTAssertFalse(model.performPurchase { XCTFail("Reentered from a state observer") })
+            }
+            defer { errorObserver.cancel(); stateObserver.cancel() }
+            XCTAssertTrue(model.performPurchase { model.purchaseState = .cancelled })
+            await model.purchaseTask?.value
+            XCTAssertTrue(sawErrorClear)
+            XCTAssertTrue(sawStart)
+            XCTAssertTrue(sawCancellation)
+            XCTAssertNil(model.purchaseTask)
+        }
+    }
+
+    @MainActor
+    func testAdmittedPurchaseRunsAfterPresentingOwnerIsReleased() async {
+        let name = "LakeKit.SubscriptionEntitlementTests." + UUID().uuidString
+        let defaults = UserDefaults(suiteName: name)!
+        defer { defaults.removePersistentDomain(forName: name) }
         let ads = AdsViewModel.shared
         let savedShowAds = ads.showAds
         let savedInitialized = ads.isInitialized
@@ -2040,6 +2071,20 @@ final class SubscriptionEntitlementTests: XCTestCase {
             ads.showAds = savedShowAds
             ads.isInitialized = savedInitialized
         }
+        var model: StoreViewModel? = makeModel(defaults: defaults)
+        weak var owner = model
+        var started = false
+        let accepted = model?.performPurchase { started = true }
+        let task = model?.purchaseTask
+        model = nil
+        XCTAssertEqual(accepted, true)
+        XCTAssertNotNil(owner)
+        await task?.value
+        XCTAssertTrue(started)
+    }
+
+    @MainActor
+    private func makeModel(defaults isolatedDefaults: UserDefaults) -> StoreViewModel {
         let model = StoreViewModel(
             products: [], studentProducts: [], highlightedProductID: Self.monthly,
             headline: "Premium", subheadline: "", productGroupHeading: "", productGroupSubtitle: nil,
@@ -2056,6 +2101,22 @@ final class SubscriptionEntitlementTests: XCTestCase {
         model.coldLaunchRetryDelaysNanoseconds = []
         model.externalEntitlementTimeoutNanoseconds = nil
         model.deliveryRetryDelaysNanoseconds = []
+        return model
+    }
+
+    @MainActor
+    private func withModel(defaults: UserDefaults? = nil, _ body: @MainActor (StoreViewModel) async -> Void) async {
+        let suiteName = "LakeKit.SubscriptionEntitlementTests." + UUID().uuidString
+        let isolatedDefaults = defaults ?? UserDefaults(suiteName: suiteName)!
+        defer { if defaults == nil { isolatedDefaults.removePersistentDomain(forName: suiteName) } }
+        let ads = AdsViewModel.shared
+        let savedShowAds = ads.showAds
+        let savedInitialized = ads.isInitialized
+        defer {
+            ads.showAds = savedShowAds
+            ads.isInitialized = savedInitialized
+        }
+        let model = makeModel(defaults: isolatedDefaults)
         await body(model)
         // Fence any independent callback before restoring the process-wide ad fixture.
         model.invalidateExternalSubscription()
