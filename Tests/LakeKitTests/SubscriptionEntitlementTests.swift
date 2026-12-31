@@ -1957,6 +1957,25 @@ final class SubscriptionEntitlementTests: XCTestCase {
         }
     }
 
+    func testSubscriptionRefreshUsesOnlyRecognizedLiveEvidenceAndDoesNotEndGrace() {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let paidThrough = now.addingTimeInterval(30)
+        let events: [SubscriptionEntitlement] = [
+            .unverified(productID: Self.monthly),
+            .verified(productID: "other", expirationDate: now),
+            .verified(productID: Self.monthly, revoked: true, expirationDate: now),
+            .verified(productID: Self.monthly, upgraded: true, expirationDate: now),
+            .verified(productID: Self.monthly, expirationDate: now.addingTimeInterval(90)),
+            .verified(productID: Self.monthly, expirationDate: paidThrough)
+        ]
+        XCTAssertEqual(SubscriptionEntitlement.nextRefresh(in: events, recognizing: [Self.monthly], after: now),
+                       paidThrough.addingTimeInterval(2))
+        let grace = [SubscriptionEntitlement.verified(productID: Self.monthly, expirationDate: paidThrough)]
+        XCTAssertNil(SubscriptionEntitlement.nextRefresh(in: grace, recognizing: [Self.monthly],
+                                                        after: paidThrough.addingTimeInterval(2)))
+        XCTAssertEqual(SubscriptionEntitlement.state(for: grace, recognizing: [Self.monthly]), .active)
+    }
+
     @MainActor
     func testDeliveryAfterThreeEmptySnapshotsRequiresVerifiedTransactionBeforeFinish() async {
         await withModel { model in
