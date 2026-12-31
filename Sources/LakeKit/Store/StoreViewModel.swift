@@ -92,6 +92,7 @@ public class StoreViewModel: NSObject, ObservableObject {
         try await Task.sleep(nanoseconds: 15_000_000_000)
     }
     private var restorePurchasesTask: Task<String?, Never>?
+    private var admittingPurchase = false
     private(set) var purchaseTask: Task<Void, Never>?
     private var externalAccountObservation: AnyCancellable?
     @Published public private(set) var externalEntitlementState: SubscriptionEntitlementState = .inactive
@@ -325,16 +326,19 @@ public class StoreViewModel: NSObject, ObservableObject {
         reportSubscriptionStarted: Bool = false,
         _ operation: @escaping @MainActor () async throws -> PurchaseOutcome
     ) -> Bool {
-        guard purchaseTask == nil, purchaseState != .inProgress else { return false }
+        guard !admittingPurchase, purchaseTask == nil, purchaseState != .inProgress else { return false }
         if let productID {
             guard !isPurchasePending(for: productID) else { return false }
         } else if hasPendingPurchase {
             return false
         }
+        // The synchronous reporting callback can reenter before the task is stored.
+        admittingPurchase = true
+        defer { admittingPurchase = false }
         purchaseGeneration &+= 1
         let report = reportSubscriptionStarted ? onSubscriptionPurchaseStarted?() : nil
-        purchaseTask = Task { @MainActor [weak self] in
-            guard let self else { return }
+        // An accepted purchase must outlive the sheet that presented it.
+        purchaseTask = Task { @MainActor [self] in
             defer {
                 if purchaseState == .inProgress { purchaseState = .unknown }
                 purchaseTask = nil

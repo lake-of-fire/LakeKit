@@ -1,3 +1,4 @@
+import Combine
 import StoreKit
 import Foundation
 import XCTest
@@ -2076,6 +2077,120 @@ final class SubscriptionEntitlementTests: XCTestCase {
     }
 
     @MainActor
+    func testAdmittedPurchaseRunsAfterPresentingOwnerIsReleased() async {
+        let suiteName = "LakeKit.SubscriptionEntitlementTests." + UUID().uuidString
+        let isolatedDefaults = UserDefaults(suiteName: suiteName)!
+        defer { isolatedDefaults.removePersistentDomain(forName: suiteName) }
+        let ads = AdsViewModel.shared
+        let savedShowAds = ads.showAds
+        let savedInitialized = ads.isInitialized
+        defer {
+            ads.showAds = savedShowAds
+            ads.isInitialized = savedInitialized
+        }
+        var model: StoreViewModel? = makeModel(defaults: isolatedDefaults)
+        weak var owner = model
+        var started = false
+        let accepted = model?.performPurchase {
+            started = true
+            return .result(.cancelled)
+        }
+        let task = model?.purchaseTask
+        model = nil
+        XCTAssertEqual(accepted, true)
+        XCTAssertNotNil(owner)
+        await task?.value
+        XCTAssertTrue(started)
+    }
+
+    @MainActor
+    func testPurchaseStateObserversCannotReenterDuringAdmissionOrCompletion() async {
+        await withModel { model in
+            var observedProgress = false
+            var observedCancellation = false
+            let observer = model.$purchaseState.dropFirst().sink { state in
+                switch state {
+                case .inProgress where !observedProgress: observedProgress = true
+                case .cancelled where !observedCancellation: observedCancellation = true
+                default: return
+                }
+                let accepted = model.performPurchase {
+                    XCTFail("Observer admitted a second purchase")
+                    return .result(.cancelled)
+                }
+                XCTAssertFalse(accepted)
+            }
+            defer { observer.cancel() }
+            let accepted = model.performPurchase {
+                model.purchaseState = .unknown
+                let second = model.performPurchase {
+                    XCTFail("Changing presentation state must not release the purchase")
+                    return .result(.cancelled)
+                }
+                XCTAssertFalse(second)
+                return .result(.cancelled)
+            }
+            XCTAssertTrue(accepted)
+            await model.purchaseTask?.value
+            XCTAssertTrue(observedProgress)
+            XCTAssertTrue(observedCancellation)
+            XCTAssertNil(model.purchaseTask)
+        }
+    }
+
+    @MainActor
+    func testSubscriptionStartedCallbackCannotAdmitAnotherPurchase() async {
+        let name = "LakeKit.SubscriptionEntitlementTests." + UUID().uuidString
+        let defaults = UserDefaults(suiteName: name)!
+        defer { defaults.removePersistentDomain(forName: name) }
+        let ads = AdsViewModel.shared
+        let showAds = ads.showAds
+        let initialized = ads.isInitialized
+        defer {
+            ads.showAds = showAds
+            ads.isInitialized = initialized
+        }
+        weak var presentingModel: StoreViewModel?
+        var nestedAdmission: Bool?
+        let model = makeModel(defaults: defaults) {
+            nestedAdmission = presentingModel?.performPurchase {
+                XCTFail("Reporting admitted a second purchase")
+                return .result(.cancelled)
+            }
+            return nil
+        }
+        presentingModel = model
+        XCTAssertTrue(model.performPurchase(reportSubscriptionStarted: true) { .result(.cancelled) })
+        XCTAssertEqual(nestedAdmission, false)
+        await model.purchaseTask?.value
+        XCTAssertNil(model.purchaseTask)
+    }
+
+    @MainActor
+    private func makeModel(
+        defaults isolatedDefaults: UserDefaults,
+        onStart: (@MainActor () -> StoreViewModel.SubscriptionPurchaseCompletion?)? = nil
+    ) -> StoreViewModel {
+        let model = StoreViewModel(
+            products: [], studentProducts: [], highlightedProductID: Self.monthly,
+            headline: "Premium", subheadline: "", productGroupHeading: "", productGroupSubtitle: nil,
+            awardTitle: nil, awardImage: nil, awardTestimonial: "", awardLink: nil, benefits: [],
+            termsOfService: URL(string: "https://example.com/terms")!,
+            privacyPolicy: URL(string: "https://example.com/privacy")!, faq: [:],
+            additionalSubscriptionProductIDs: [Self.monthly, Self.annual],
+            subscriptionDefaults: isolatedDefaults,
+            onSubscriptionPurchaseStarted: onStart
+        )
+        model.entitlementClient = .init(current: { [] }, sync: {}, updates: { _ in
+            AsyncStream { $0.finish() }
+        })
+        model.deliveryRetryDelaysNanoseconds = []
+        model.restoreRetryDelaysNanoseconds = []
+        model.coldLaunchRetryDelaysNanoseconds = []
+        return model
+    }
+
+    @MainActor
     private func withModel(defaults: UserDefaults? = nil, _ body: @MainActor (StoreViewModel) async -> Void) async {
         let suiteName = "LakeKit.SubscriptionEntitlementTests." + UUID().uuidString
         let isolatedDefaults = defaults ?? UserDefaults(suiteName: suiteName)!
@@ -2087,21 +2202,7 @@ final class SubscriptionEntitlementTests: XCTestCase {
             ads.showAds = savedShowAds
             ads.isInitialized = savedInitialized
         }
-        let model = StoreViewModel(
-            products: [], studentProducts: [], highlightedProductID: Self.monthly,
-            headline: "Premium", subheadline: "", productGroupHeading: "", productGroupSubtitle: nil,
-            awardTitle: nil, awardImage: nil, awardTestimonial: "", awardLink: nil, benefits: [],
-            termsOfService: URL(string: "https://example.com/terms")!,
-            privacyPolicy: URL(string: "https://example.com/privacy")!, faq: [:],
-            additionalSubscriptionProductIDs: [Self.monthly, Self.annual],
-            subscriptionDefaults: isolatedDefaults
-        )
-        model.entitlementClient = .init(current: { [] }, sync: {}, updates: { _ in
-            AsyncStream { $0.finish() }
-        })
-        model.deliveryRetryDelaysNanoseconds = []
-        model.restoreRetryDelaysNanoseconds = []
-        model.coldLaunchRetryDelaysNanoseconds = []
+        let model = makeModel(defaults: isolatedDefaults)
         await body(model)
         // Fence any independent callback before restoring the process-wide ad fixture.
         model.invalidateExternalSubscription()
