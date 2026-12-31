@@ -128,7 +128,10 @@ public class StoreViewModel: NSObject, ObservableObject {
     // for a fresh model or a replacement account.
     private let subscriptionDefaults: UserDefaults
     var entitlementClient = SubscriptionEntitlementClient.live
-    var deliveryRetryDelaysNanoseconds: [UInt64] = [200_000_000, 500_000_000]
+    // A verified purchase update can precede its current-entitlements row
+    // by over a second. Keep the early reads and one bounded later check.
+    static let deliveryRetrySchedule: [UInt64] = [200_000_000, 500_000_000, 1_500_000_000]
+    var deliveryRetryDelaysNanoseconds = StoreViewModel.deliveryRetrySchedule
     private var verifiedAppleTransactionIDs: Set<UInt64> = []
     private var unfinishedSweepGeneration: UInt64?
 

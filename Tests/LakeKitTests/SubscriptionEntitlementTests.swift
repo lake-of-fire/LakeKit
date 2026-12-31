@@ -1087,6 +1087,35 @@ final class SubscriptionEntitlementTests: XCTestCase {
     }
 
     @MainActor
+    func testDeliveryAfterThreeEmptySnapshotsRequiresVerifiedTransactionBeforeFinish() async {
+        await withModel { model in
+            let (stream, continuation) = AsyncStream.makeStream(of: SubscriptionEntitlementUpdate.self)
+            defer { continuation.finish() }
+            let processed = EntitlementTestGate<Void>()
+            var finishedWhileActive = false
+            var reads = 0
+            // Exercise every scheduled attempt without sleeping for real StoreKit latency.
+            model.deliveryRetryDelaysNanoseconds = StoreViewModel.deliveryRetrySchedule.map { _ in 0 }
+            model.entitlementClient.current = {
+                reads += 1
+                XCTAssertFalse(model.isSubscribed)
+                if reads <= 3 { return [] }
+                return [.verified(productID: Self.monthly, transactionID: 10)]
+            }
+            model.entitlementClient.updates = { _ in stream }
+            model.entitlementClient.finishUnfinished = { _, _ in processed.open(()) }
+            model.startMonitoringEntitlements()
+            continuation.yield(.init(finish: {
+                await MainActor.run { finishedWhileActive = model.entitlementState == .active }
+            }, transactionID: 10))
+            // The sweep runs after delivery even when the retries are exhausted.
+            await processed.wait()
+            XCTAssertTrue(finishedWhileActive)
+            XCTAssertEqual(reads, 4)
+        }
+    }
+
+    @MainActor
     func testUnfinishedTransactionIsRecoveredAfterItsOwnAppleEntitlementAppears() async {
         await withModel { model in
             let (stream, continuation) = AsyncStream.makeStream(of: SubscriptionEntitlementUpdate.self)
