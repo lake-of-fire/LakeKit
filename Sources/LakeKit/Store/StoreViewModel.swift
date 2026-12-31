@@ -78,6 +78,9 @@ public class StoreViewModel: NSObject, ObservableObject {
     
     @Published public var purchaseState: PurchaseState = .unknown
     @Published public private(set) var pendingPurchaseProductID: String?
+    private var pendingPurchaseProductIDs: [String] = [] {
+        didSet { pendingPurchaseProductID = pendingPurchaseProductIDs.last }
+    }
     
     @AppStorage("pendingReferralCode") private var pendingReferralCode: String?
     public var isSubscribed: Bool { entitlementState == .active }
@@ -313,40 +316,46 @@ public class StoreViewModel: NSObject, ObservableObject {
             return {
                 defer { if let submission { checkout?.finish(submission) } }
                 if let submission {
-                    guard !Task.isCancelled, checkout?.submission?.id == submission.id else { return }
+                    guard !Task.isCancelled, checkout?.submission?.id == submission.id else { return false }
+                    let ownershipAllowed = await self.revalidateAppleOwnershipForPurchase()
+                    guard !Task.isCancelled, checkout?.submission?.id == submission.id else { return false }
+                    guard ownershipAllowed else {
+                        self.purchaseError = "Your subscription status changed. Check your access before trying again."
+                        return false
+                    }
                     let offerMatches = await submission.matchesOffer(for: product, displayedOffer: displayedOffer)
-                    guard !Task.isCancelled, checkout?.submission?.id == submission.id else { return }
+                    guard !Task.isCancelled, checkout?.submission?.id == submission.id else { return false }
                     guard offerMatches else {
                         self.subscriptionOfferRevision += 1
                         self.purchaseError = "Your offer changed. Check the updated price and select a plan again."
-                        return
+                        return false
                     }
                     // A storefront update can arrive during eligibility lookup.
                     // Sample it last and recheck authority after this final suspension.
                     let currentRegion = await Storefront.current?.countryCode
-                    guard !Task.isCancelled, checkout?.submission?.id == submission.id else { return }
+                    guard !Task.isCancelled, checkout?.submission?.id == submission.id else { return false }
                     guard self.subscriptionPurchaseAllowed else {
                         self.purchaseError = "Your subscription status changed. Check your access before trying again."
-                        return
+                        return false
                     }
                     guard submission.matches(productID: product.id, currentRegion: currentRegion),
                           (self.products + self.studentProducts).contains(where: {
                               $0.selectedProduct(pendingReferralCode: self.pendingReferralCode).id == product.id
                           }) else {
                         self.purchaseError = "The App Store or your plan changed. Please select a plan again."
-                        return
+                        return false
                     }
                     guard AppStore.canMakePayments else {
                         self.setPurchaseState(.userCannotMakePayments)
                         self.recordPurchaseOutcomeError(for: .userCannotMakePayments)
-                        return
+                        return false
                     }
                     if let review = submission.review {
                         do {
                             try SubscriptionTermsArchive.save(review.fullText)
                         } catch {
                             self.purchaseError = "Couldn’t save your subscription terms. Check your available storage and try again."
-                            return
+                            return false
                         }
                     }
                 }
@@ -356,6 +365,7 @@ public class StoreViewModel: NSObject, ObservableObject {
                                                                  submission: submission) {
                     report?(outcome)
                 }
+                return true
             }
         }
         if !started, let submission {
@@ -515,23 +525,31 @@ public class StoreViewModel: NSObject, ObservableObject {
             graceDeadline: currentDate.addingTimeInterval(verifiedPurchaseGraceInterval),
             supersededGeneration: appleRefreshPending ? subscriptionRefreshGeneration : nil
         )
+        retireApprovedPendingPurchases(for: [productID])
         appleEntitlementState = .active
         publishCombinedEntitlementState()
         return true
     }
 
     func isPurchasePending(for productID: String) -> Bool {
-        guard purchaseState == .pending else { return false }
-        guard let pendingPurchaseProductID else { return true }
-        return pendingPurchaseProductID == productID
+        pendingPurchaseProductIDs.contains(productID)
+            || (purchaseState == .pending && pendingPurchaseProductIDs.isEmpty)
     }
 
-    /// Clear a stale Ask-to-Buy `.pending` state when the user reopens the store
-    /// or restores purchases without finding an active subscription.
+    /// Explicitly allow retrying stale Ask-to-Buy requests.
     public func clearPendingPurchaseState() {
-        guard purchaseTask == nil, purchaseState == .pending else { return }
-        purchaseState = .unknown
-        pendingPurchaseProductID = nil
+        guard purchaseTask == nil, purchaseState == .pending || !pendingPurchaseProductIDs.isEmpty else { return }
+        if purchaseState == .pending { purchaseState = .unknown }
+        pendingPurchaseProductIDs.removeAll()
+    }
+
+    private func retireApprovedPendingPurchases(for productIDs: Set<String>) {
+        let remaining = pendingPurchaseProductIDs.filter { !productIDs.contains($0) }
+        guard remaining.count != pendingPurchaseProductIDs.count else { return }
+        if purchaseState == .pending, let pendingPurchaseProductID, productIDs.contains(pendingPurchaseProductID) {
+            purchaseState = .purchased
+        }
+        pendingPurchaseProductIDs = remaining
     }
 
     @discardableResult
@@ -540,52 +558,43 @@ public class StoreViewModel: NSObject, ObservableObject {
         productID: String? = nil,
         _ operation: @escaping @MainActor () async -> Void
     ) -> Bool {
-        admitPurchase(productID: productID) { operation }
+        admitPurchase(productID: productID) {
+            {
+                await operation()
+                return true
+            }
+        }
     }
 
-    /// Admit one purchase at a time and snapshot any state the operation needs before its first actor hop.
-    @discardableResult
-    func admitPurchase(
+    /// Prepare synchronously and reconcile after operations that reach the payment step.
+    private func admitPurchase(
         productID: String?,
-        prepareOperation: () -> (@MainActor () async -> Void)
+        prepareOperation: () -> (@MainActor () async -> Bool)
     ) -> Bool {
         guard purchaseTask == nil, purchaseState != .inProgress else {
             return false
         }
-        if purchaseState == .pending {
-            // Keep blocking duplicate taps for the same pending product (or
-            // unscoped legacy pending state), but allow switching to another product.
-            guard let productID,
-                  let pendingPurchaseProductID,
-                  pendingPurchaseProductID != productID else {
-                return false
-            }
+        if let productID {
+            guard !isPurchasePending(for: productID) else { return false }
+        } else if purchaseState == .pending || !pendingPurchaseProductIDs.isEmpty {
+            return false
         }
-        pendingPurchaseProductID = nil
         purchaseError = nil
         purchaseState = .inProgress
         let operation = prepareOperation()
         purchaseTask = Task { @MainActor [weak self] in
             guard let self else { return }
-            defer {
-                if self.purchaseState == .inProgress {
-                    self.purchaseState = .unknown
-                }
-                if self.purchaseState == .pending {
-                    self.pendingPurchaseProductID = productID
-                } else {
-                    self.pendingPurchaseProductID = nil
-                }
-                self.purchaseTask = nil
-            }
-            await operation()
+            defer { self.purchaseTask = nil }
+            let needsReconciliation = await operation()
             if self.purchaseState == .inProgress {
                 self.purchaseState = .unknown
             }
-            if self.purchaseState == .pending {
-                self.pendingPurchaseProductID = productID
+            if self.purchaseState == .pending, let productID {
+                self.pendingPurchaseProductIDs.append(productID)
             }
-            await self.reconcileEntitlements(waitForExternal: false)
+            if needsReconciliation {
+                await self.reconcileEntitlements(waitForExternal: false)
+            }
         }
         return true
     }
@@ -689,6 +698,13 @@ public class StoreViewModel: NSObject, ObservableObject {
         if !appleRefreshPending {
             await subscriptionRefreshTask?.value
         }
+    }
+
+    /// Sample the current StoreKit entitlement through the shared generation fence.
+    /// Checkout does not prompt for App Store sync or restart the external account lookup.
+    func revalidateAppleOwnershipForPurchase() async -> Bool {
+        await reconcileEntitlements(waitForExternal: false, includeExternal: false)
+        return !Task.isCancelled && subscriptionPurchaseAllowed
     }
 
     // Another subscription, even for the same product, does not confirm delivery.
@@ -857,6 +873,7 @@ public class StoreViewModel: NSObject, ObservableObject {
         let productIDs = subscriptionProductIDs
         verifiedAppleTransactionIDs = Set((entitlements ?? []).lazy
             .filter { productIDs.contains($0.productID) }.compactMap(\.verifiedTransactionID))
+        retireApprovedPendingPurchases(for: Set((entitlements ?? []).compactMap(\.verifiedProductID)))
         if let recent = recentVerifiedPurchase {
             if recent.supersededGeneration == generation {
                 state = .active
@@ -981,12 +998,10 @@ public class StoreViewModel: NSObject, ObservableObject {
     }
 
     private func publishEntitlementState(_ state: SubscriptionEntitlementState) {
-        // Approval arrives through the entitlement listener rather than the
-        // original purchase result. Retire pending so a later expiry can offer
-        // resubscription instead of retaining a completed approval indefinitely.
-        if state == .active, purchaseState == .pending {
+        // Keep legacy unscoped pending behavior. Scoped approvals are retired by
+        // their verified product IDs, even while another plan is in progress.
+        if state == .active, purchaseState == .pending, pendingPurchaseProductIDs.isEmpty {
             purchaseState = .purchased
-            pendingPurchaseProductID = nil
         }
         if state == .active {
             restorePurchasesError = nil
@@ -1044,7 +1059,7 @@ public class StoreViewModel: NSObject, ObservableObject {
                 }
             }
             await finishUnfinishedAppleTransactions()
-            if entitlementState != .active {
+            if !appleRefreshPending, appleEntitlementState == .inactive {
                 clearPendingPurchaseState()
             }
             switch entitlementState {
@@ -1066,7 +1081,6 @@ public class StoreViewModel: NSObject, ObservableObject {
                     await finishUnfinishedAppleTransactions()
                     return nil
                 }
-                clearPendingPurchaseState()
             }
             if Self.isUserCancelledStoreError(error) {
                 return "Restore was cancelled. Please try again to restore your purchases."

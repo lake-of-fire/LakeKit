@@ -959,6 +959,49 @@ final class SubscriptionEntitlementTests: XCTestCase {
     }
 
     @MainActor
+    func testCheckoutRevalidatesAppleOwnershipAndDiscardsASupersededRead() async {
+        await withModel { model in
+            var externalReads = 0
+            model.isSubscribedFromElsewhereCallback = { _ in
+                externalReads += 1
+                return false
+            }
+            model.entitlementClient.sync = { XCTFail("Checkout should not request an App Store sync") }
+            await model.reconcileEntitlements()
+            XCTAssertTrue(model.subscriptionPurchaseAllowed)
+            XCTAssertEqual(externalReads, 1)
+
+            let started = EntitlementTestGate<Void>()
+            let release = EntitlementTestGate<Void>()
+            var appleReads = 0
+            model.entitlementClient.current = {
+                appleReads += 1
+                if appleReads == 1 {
+                    started.open(())
+                    await release.wait()
+                    return []
+                }
+                return [.verified(productID: Self.monthly)]
+            }
+            let validation = Task { @MainActor in await model.revalidateAppleOwnershipForPurchase() }
+            await started.wait()
+            let obsoleteRead = model.subscriptionRefreshTask
+            XCTAssertFalse(model.subscriptionPurchaseAllowed)
+
+            let freshResult = await model.revalidateAppleOwnershipForPurchase()
+            release.open(())
+            await obsoleteRead?.value
+            let obsoleteResult = await validation.value
+
+            XCTAssertFalse(freshResult)
+            XCTAssertFalse(obsoleteResult)
+            XCTAssertEqual(model.effectiveAppleEntitlementState, .active)
+            XCTAssertEqual(appleReads, 2)
+            XCTAssertEqual(externalReads, 1)
+        }
+    }
+
+    @MainActor
     func testExternalOutageKeepsApplePurchaseEnabledWhilePreventingDoublePurchase() async {
         await withModel { model in
             model.entitlementClient.current = { [] }
@@ -1122,28 +1165,63 @@ final class SubscriptionEntitlementTests: XCTestCase {
             )
             XCTAssertFalse(model.performPurchase(productID: Self.monthly) {})
 
-            // Switching to a different product is allowed and clears the old pending product.
+            // A different plan may be selected and cancelled independently.
+            XCTAssertTrue(model.performPurchase(productID: Self.annual) {
+                model.purchaseState = .cancelled
+            })
+            await model.purchaseTask?.value
+            XCTAssertEqual(model.purchaseState, .cancelled)
+            XCTAssertTrue(model.isPurchasePending(for: Self.monthly))
+            XCTAssertFalse(model.performPurchase(productID: Self.monthly) {})
+            XCTAssertEqual(
+                SubscriptionPurchasePolicy.presentationState(
+                    entitlementState: model.entitlementState,
+                    appleEntitlementState: model.effectiveAppleEntitlementState,
+                    externalEntitlementState: model.effectiveExternalEntitlementState,
+                    purchaseState: model.purchaseState,
+                    isPendingForProduct: model.isPurchasePending(for: Self.monthly)
+                ),
+                .pending
+            )
+
             let annualAccepted = model.performPurchase(productID: Self.annual) {
                 model.purchaseState = .pending
             }
             await model.purchaseTask?.value
             XCTAssertTrue(annualAccepted)
             XCTAssertEqual(model.pendingPurchaseProductID, Self.annual)
-            XCTAssertFalse(model.isPurchasePending(for: Self.monthly))
+            XCTAssertTrue(model.isPurchasePending(for: Self.monthly))
             XCTAssertTrue(model.isPurchasePending(for: Self.annual))
+            XCTAssertFalse(model.performPurchase(productID: Self.annual) {})
+            XCTAssertFalse(model.performPurchase(productID: Self.monthly) {})
 
-            // Reopening StoreView clears stale pending state.
+            model.entitlementClient.current = { [.verified(productID: Self.annual)] }
+            await model.reconcileEntitlements()
+            model.entitlementClient.current = { [] }
+            await model.reconcileEntitlements()
+            XCTAssertEqual(model.pendingPurchaseProductID, Self.monthly)
+            XCTAssertTrue(model.isPurchasePending(for: Self.monthly))
+            XCTAssertFalse(model.isPurchasePending(for: Self.annual))
+
+            // Explicit reset remains available to recover stale pending state.
             model.clearPendingPurchaseState()
-            XCTAssertEqual(model.purchaseState, .unknown)
             XCTAssertNil(model.pendingPurchaseProductID)
+            XCTAssertFalse(model.isPurchasePending(for: Self.monthly))
 
-            // Restore Purchases with no active subscription also clears stale pending state.
+            // A cancelled restore preserves the guard. A completed restore that
+            // confirms no Apple subscription allows the user to try again.
             XCTAssertTrue(model.performPurchase(productID: Self.monthly) {
                 model.purchaseState = .pending
             })
             await model.purchaseTask?.value
             XCTAssertEqual(model.purchaseState, .pending)
+            model.entitlementClient.sync = { throw StoreKitError.userCancelled }
+            let cancelledRestore = await model.restorePurchases()
+            XCTAssertNotNil(cancelledRestore)
+            XCTAssertTrue(model.isPurchasePending(for: Self.monthly))
+            XCTAssertFalse(model.performPurchase(productID: Self.monthly) {})
 
+            model.entitlementClient.sync = {}
             _ = await model.restorePurchases()
             XCTAssertEqual(model.purchaseState, .unknown)
             XCTAssertNil(model.pendingPurchaseProductID)

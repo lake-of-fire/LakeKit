@@ -117,11 +117,13 @@ final class SubscriptionCheckoutTests: XCTestCase {
         XCTAssertNil(checkout.submission)
     }
 
-    func testPaywallReappearingAfterReviewDoesNotResetPendingPurchase() async {
+    func testPaywallReappearingAfterReviewDoesNotStartANewPresentation() {
         var impression = PaywallImpression()
+        var secondWindow = PaywallImpression()
         XCTAssertTrue(impression.beginPresentation())
         XCTAssertFalse(impression.shouldReport(isPresented: true, entitlement: .checking))
         XCTAssertTrue(impression.shouldReport(isPresented: true, entitlement: .inactive))
+        XCTAssertTrue(secondWindow.beginPresentation())
         XCTAssertFalse(impression.beginPresentation())
         XCTAssertFalse(impression.shouldReport(isPresented: true, entitlement: .inactive))
     }

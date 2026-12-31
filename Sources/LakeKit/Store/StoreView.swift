@@ -477,7 +477,7 @@ struct PaywallImpression {
     private var hasAppeared = false
 
     /// A full-screen review can make the paywall disappear and reappear.
-    /// Only a new paywall presentation should retire pending purchases or errors.
+    /// Only a new paywall presentation should reset errors.
     mutating func beginPresentation() -> Bool {
         guard !hasAppeared else { return false }
         hasAppeared = true
@@ -967,7 +967,6 @@ public struct StoreView: View {
         .onAppear {
             reportPaywallIfEligible()
             guard impression.beginPresentation() else { return }
-            storeViewModel.clearPendingPurchaseState()
             if !storeViewModel.isRestoringPurchases {
                 storeViewModel.restorePurchasesError = nil
             }

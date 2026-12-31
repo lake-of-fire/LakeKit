@@ -43,9 +43,11 @@ struct SubscriptionReviewView: View {
                         }.accessibilityElement(children: .combine)
                         ForEach(info.sections, id: \.heading) { section in
                             VStack(alignment: .leading, spacing: 4) {
-                                Text(section.heading).font(.subheadline).bold()
+                                Text(section.heading)
+                                    .font(.subheadline).bold()
+                                    .accessibilityAddTraits(.isHeader)
                                 Text(section.text).font(.callout)
-                            }.accessibilityElement(children: .combine)
+                            }
                         }
                         Divider()
                         Text("Access starts when Apple confirms your purchase. You need a compatible device, an Apple Account and internet access for purchases and syncing.")

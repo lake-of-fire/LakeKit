@@ -56,8 +56,7 @@ enum SubscriptionPurchasePolicy {
             entitlementState: entitlementState,
             appleEntitlementState: entitlementState,
             externalEntitlementState: .inactive,
-            purchaseState: purchaseState,
-            isPendingForProduct: true
+            purchaseState: purchaseState
         )
     }
 
@@ -66,7 +65,7 @@ enum SubscriptionPurchasePolicy {
         appleEntitlementState: SubscriptionEntitlementState,
         externalEntitlementState: SubscriptionEntitlementState,
         purchaseState: PurchaseState,
-        isPendingForProduct: Bool = true
+        isPendingForProduct: Bool? = nil
     ) -> PurchaseState {
         if purchaseState == .inProgress { return .inProgress }
         if entitlementState == .active
@@ -74,7 +73,7 @@ enum SubscriptionPurchasePolicy {
             || externalEntitlementState == .active {
             return .purchased
         }
-        if purchaseState == .pending && isPendingForProduct { return .pending }
+        if isPendingForProduct ?? (purchaseState == .pending) { return .pending }
         switch appleEntitlementState {
         case .active:
             return .purchased
