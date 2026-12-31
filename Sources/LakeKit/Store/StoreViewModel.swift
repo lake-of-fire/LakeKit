@@ -85,6 +85,7 @@ public class StoreViewModel: NSObject, ObservableObject {
     // Internal read access lets regression tests join obsolete workers after
     // releasing their providers. UI callers use reconcileEntitlements().
     private(set) var subscriptionRefreshTask: Task<Void, Never>?
+    private var subscriptionBoundaryTask: Task<Void, Never>?
     private var subscriptionMonitorTask: Task<Void, Never>?
     private(set) var externalSubscriptionTask: Task<Void, Never>?
     private var externalSubscriptionTimeoutTask: Task<Void, Never>?
@@ -482,6 +483,7 @@ public class StoreViewModel: NSObject, ObservableObject {
         subscriptionRefreshTask?.cancel()
         externalSubscriptionTask?.cancel()
         externalSubscriptionTimeoutTask?.cancel()
+        subscriptionBoundaryTask?.cancel()
         subscriptionMonitorTask?.cancel()
         restorePurchasesTask?.cancel()
         purchaseTask?.cancel()
@@ -711,6 +713,28 @@ public class StoreViewModel: NSObject, ObservableObject {
         for waiter in waiters { waiter.resume() }
     }
 
+    private func scheduleSubscriptionRefresh(for entitlements: [SubscriptionEntitlement]) {
+        subscriptionBoundaryTask?.cancel()
+        subscriptionBoundaryTask = nil
+        let current = now()
+        guard let deadline = SubscriptionEntitlement.nextRefresh(
+            in: entitlements, recognizing: subscriptionProductIDs, after: current
+        ) else { return }
+
+        subscriptionBoundaryTask = Task { @MainActor [weak self] in
+            // Recompute wall time after sleep and avoid overflowing UInt64 on distant dates.
+            while let remaining = self.map({ deadline.timeIntervalSince($0.now()) }), remaining > 0 {
+                do {
+                    try await Task.sleep(nanoseconds: UInt64(min(remaining, 86_400) * 1_000_000_000))
+                } catch { return }
+            }
+            guard let self, !Task.isCancelled else { return }
+            self.subscriptionBoundaryTask = nil
+            guard !self.appleRefreshPending else { return }
+            await self.reconcileEntitlements(waitForExternal: false, includeExternal: false)
+        }
+    }
+
     private func readAppleEntitlements(generation: UInt64) async {
         var entitlements: [SubscriptionEntitlement]?
         var state: SubscriptionEntitlementState
@@ -755,6 +779,7 @@ public class StoreViewModel: NSObject, ObservableObject {
 #endif
         guard generation == subscriptionRefreshGeneration, !Task.isCancelled else { return }
         hadPriorPersistedSubscriptionHint = false
+        if let entitlements { scheduleSubscriptionRefresh(for: entitlements) }
         let productIDs = subscriptionProductIDs
         let recognizedEntitlements = (entitlements ?? []).filter { productIDs.contains($0.productID) }
         verifiedAppleTransactionIDs = Set(recognizedEntitlements.compactMap(\.verifiedTransactionID))

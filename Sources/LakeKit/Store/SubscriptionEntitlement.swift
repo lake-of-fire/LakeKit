@@ -15,37 +15,50 @@ enum SubscriptionEntitlement: Sendable {
         productID: String,
         revoked: Bool = false,
         upgraded: Bool = false,
-        transactionID: UInt64? = nil
+        transactionID: UInt64? = nil,
+        expirationDate: Date? = nil
     )
     case unverified(productID: String, transactionID: UInt64? = nil)
 
     var productID: String {
         switch self {
-        case .verified(let id, _, _, _), .unverified(let id, _): return id
+        case .verified(let id, _, _, _, _), .unverified(let id, _): return id
         }
     }
 
     var transactionID: UInt64? {
         switch self {
-        case .verified(_, _, _, let id), .unverified(_, let id): return id
+        case .verified(_, _, _, let id, _), .unverified(_, let id): return id
         }
     }
 
     var verifiedTransactionID: UInt64? {
-        guard case .verified(_, revoked: false, upgraded: false, let transactionID) = self else { return nil }
+        guard case .verified(_, revoked: false, upgraded: false, let transactionID, _) = self else { return nil }
         return transactionID
     }
 
     var verifiedProductID: String? {
-        guard case .verified(let productID, revoked: false, upgraded: false, _) = self else { return nil }
+        guard case .verified(let productID, revoked: false, upgraded: false, _, _) = self else { return nil }
         return productID
+    }
+
+    // A paid period may end without a status event. Its date is only a
+    // reason to read StoreKit again. Membership can continue during grace.
+    static func nextRefresh(in entitlements: [Self], recognizing productIDs: Set<String>, after now: Date) -> Date? {
+        entitlements.compactMap { item -> Date? in
+            guard case .verified(let id, false, false, _, let expiration?) = item,
+                  productIDs.contains(id) else { return nil }
+            // Allow the current-entitlements feed to settle across a renewal.
+            let refresh = expiration.addingTimeInterval(2)
+            return refresh > now ? refresh : nil
+        }.min()
     }
 
     static func state(for entitlements: [Self], recognizing productIDs: Set<String>) -> SubscriptionEntitlementState {
         var hasVerificationFailure = false
         for entitlement in entitlements where productIDs.contains(entitlement.productID) {
             switch entitlement {
-            case .verified(_, revoked: false, upgraded: false, _): return .active
+            case .verified(_, revoked: false, upgraded: false, _, _): return .active
             case .verified: continue
             case .unverified: hasVerificationFailure = true
             }
@@ -131,7 +144,8 @@ struct SubscriptionEntitlementClient {
                             productID: transaction.productID,
                             revoked: transaction.revocationDate != nil,
                             upgraded: transaction.isUpgraded,
-                            transactionID: transaction.id
+                            transactionID: transaction.id,
+                            expirationDate: transaction.expirationDate
                         ))
                     case .unverified(let transaction, _):
                         entitlements.append(.unverified(
