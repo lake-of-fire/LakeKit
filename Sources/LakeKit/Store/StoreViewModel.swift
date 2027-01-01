@@ -381,6 +381,7 @@ public class StoreViewModel: NSObject, ObservableObject {
                 )
             } catch {
                 guard !Task.isCancelled else { return .aborted }
+                if checkout == nil { throw error }
                 if Self.isUserCancelledStoreError(error) {
                     return .result(.cancelled, report: deferredReport)
                 }
@@ -471,7 +472,9 @@ public class StoreViewModel: NSObject, ObservableObject {
         guard let scene = UIApplication.shared.connectedScenes.first else { return nil }
         return try await product.purchase(confirmIn: scene, options: options)
 #endif
+#if !os(visionOS)
         return try await product.purchase(options: options)
+#endif
     }
 
     private static func deliveredSubscriptionOutcome(for transaction: StoreKit.Transaction) -> SubscriptionPurchaseOutcome {
