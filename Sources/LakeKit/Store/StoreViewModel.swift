@@ -513,6 +513,7 @@ public class StoreViewModel: NSObject, ObservableObject {
         }
         // Published properties notify observers synchronously, before the new
         // value is visible. Reserve admission before notifying any observer.
+        // The synchronous reporting callback can reenter before the task is stored.
         admittingPurchase = true
         defer { admittingPurchase = false }
         purchaseGeneration &+= 1
@@ -669,6 +670,7 @@ public class StoreViewModel: NSObject, ObservableObject {
         subscriptionBoundaryTask?.cancel()
         externalSubscriptionTask?.cancel()
         externalSubscriptionTimeoutTask?.cancel()
+        subscriptionBoundaryTask?.cancel()
         subscriptionMonitorTask?.cancel()
         restorePurchasesTask?.cancel()
         purchaseTask?.cancel()
