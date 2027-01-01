@@ -667,7 +667,6 @@ public class StoreViewModel: NSObject, ObservableObject {
 
     deinit {
         subscriptionRefreshTask?.cancel()
-        subscriptionBoundaryTask?.cancel()
         externalSubscriptionTask?.cancel()
         externalSubscriptionTimeoutTask?.cancel()
         subscriptionBoundaryTask?.cancel()
