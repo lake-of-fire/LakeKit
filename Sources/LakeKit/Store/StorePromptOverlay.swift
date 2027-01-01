@@ -3,8 +3,20 @@ import StoreHelper
 import SwiftUtilities
 
 public extension View {
-    func storePromptOverlay(isPresented: Binding<Bool>, isStoreSheetPresented: Binding<Bool>, headlineText: String, bodyText: String, storeButtonText: String, alternativeButtonText: String? = nil, alternativeButtonAction: (() -> Void)? = nil, toDismissFirst: Binding<Bool>? = nil) -> some View {
-        self.modifier(StorePromptOverlayModifier(isPresented: isPresented, isStoreSheetPresented: isStoreSheetPresented, headlineText: headlineText, bodyText: bodyText, storeButtonText: storeButtonText, alternativeButtonText: alternativeButtonText, alternativeButtonAction: alternativeButtonAction, toDismissFirst: toDismissFirst))
+    /// Inline prompts take their natural height inside lists or safe area insets.
+    /// Other callers keep the original overlay presentation.
+    func storePromptOverlay(
+        isPresented: Binding<Bool>, isStoreSheetPresented: Binding<Bool>,
+        headlineText: String, bodyText: String, storeButtonText: String,
+        alternativeButtonText: String? = nil, alternativeButtonAction: (() -> Void)? = nil,
+        toDismissFirst: Binding<Bool>? = nil, inline: Bool = false
+    ) -> some View {
+        modifier(StorePromptOverlayModifier(
+            isPresented: isPresented, isStoreSheetPresented: isStoreSheetPresented,
+            headlineText: headlineText, bodyText: bodyText, storeButtonText: storeButtonText,
+            alternativeButtonText: alternativeButtonText, alternativeButtonAction: alternativeButtonAction,
+            toDismissFirst: toDismissFirst, inline: inline
+        ))
     }
 }
 
@@ -16,10 +28,61 @@ public struct StorePrompt: View {
     public let alternativeButtonText: String?
     public let alternativeButtonAction: (() -> Void)?
     @Binding public var toDismissFirst: Bool
+    var inline = false
     
     @ScaledMetric(relativeTo: .body) private var maxWidth = 340
     
+    @ViewBuilder
+    private var actions: some View {
+        Button {
+            if !toDismissFirst {
+                isPresented = true
+            } else {
+                toDismissFirst = false
+                Task.detached {
+                    do {
+                        try await Task.sleep(nanoseconds: UInt64(round(0.1 * 1_000_000_000)))
+                        Task { @MainActor in
+                            isPresented = true
+                        }
+                    }
+                }
+            }
+        } label: {
+            Text(storeButtonText)
+                .frame(maxWidth: .infinity)
+        }
+        .buttonStyle(.borderedProminent)
+
+        if let alternativeButtonText = alternativeButtonText, let alternativeButtonAction = alternativeButtonAction {
+            Button(action: alternativeButtonAction, label: {
+                Text(alternativeButtonText)
+                    .frame(maxWidth: .infinity)
+            })
+            .buttonStyle(.bordered)
+            .tint(.primary)
+        }
+    }
+
     public var body: some View {
+        if inline {
+            VStack(spacing: 12) {
+                VStack(spacing: 4) {
+                    Text(headlineText).font(.headline)
+                    Text(bodyText).font(.subheadline).foregroundStyle(.secondary)
+                }
+                actions.controlSize(.large)
+            }
+            .multilineTextAlignment(.center)
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: maxWidth)
+            .frame(maxWidth: .infinity)
+        } else {
+            overlayPrompt
+        }
+    }
+
+    private var overlayPrompt: some View {
         ScrollView {
             VStack(alignment: .center, spacing: 12) {
                 VStack(alignment: .center, spacing: 5) {
@@ -35,35 +98,8 @@ public struct StorePrompt: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 
-                Button {
-                    if !toDismissFirst {
-                        isPresented = true
-                    } else {
-                        toDismissFirst = false
-                        Task.detached {
-                            do {
-                                try await Task.sleep(nanoseconds: UInt64(round(0.1 * 1_000_000_000)))
-                                Task { @MainActor in
-                                    isPresented = true
-                                }
-                            }
-                        }
-                    }
-                } label: {
-                    Text(storeButtonText)
-                        .frame(maxWidth: .infinity)
-                }
-                .buttonStyle(.borderedProminent)
-                
-                if let alternativeButtonText = alternativeButtonText, let alternativeButtonAction = alternativeButtonAction {
-                    Button(action: alternativeButtonAction, label: {
-                        Text(alternativeButtonText)
-                            .frame(maxWidth: .infinity)
-                    })
-                    .buttonStyle(.bordered)
-                    .tint(.primary)
-                }
-                
+                actions
+
                 Text(bodyText)
                     .font(.footnote)
             }
@@ -96,6 +132,7 @@ public struct StorePromptOverlayModifier: ViewModifier {
     public let alternativeButtonAction: (() -> Void)?
     public let toDismissFirst: Binding<Bool>?
     public let presentsStoreSheet: Bool = true
+    var inline = false
     
     @Environment(\.colorScheme) private var colorScheme
     @ObservedObject private var adsViewModel = AdsViewModel.shared
@@ -107,7 +144,23 @@ public struct StorePromptOverlayModifier: ViewModifier {
         return adsViewModel.showAds && isPresented
     }
     
+    private var prompt: some View {
+        StorePrompt(isPresented: $isStoreSheetPresented, headlineText: headlineText,
+                    bodyText: bodyText, storeButtonText: storeButtonText,
+                    alternativeButtonText: alternativeButtonText, alternativeButtonAction: alternativeButtonAction,
+                    toDismissFirst: toDismissFirst ?? .constant(false), inline: inline)
+    }
+
     public func body(content: Content) -> some View {
+        if inline {
+            content
+            if isOverlayPresented { prompt }
+        } else {
+            overlay(on: content)
+        }
+    }
+
+    private func overlay(on content: Content) -> some View {
         content
             .overlay {
                 if isOverlayPresented {
@@ -143,7 +196,7 @@ public struct StorePromptOverlayModifier: ViewModifier {
                         }
                     }
                     .overlay(alignment: .center) {
-                        StorePrompt(isPresented: $isStoreSheetPresented, headlineText: headlineText, bodyText: bodyText, storeButtonText: storeButtonText, alternativeButtonText: alternativeButtonText, alternativeButtonAction: alternativeButtonAction, toDismissFirst: toDismissFirst ?? .constant(false))
+                        prompt
                             .groupBoxShadow(cornerRadius: 12)
                             .padding([.leading, .trailing], 20)
                             .opacity(hasOverlayAppeared ? 1 : 0)
