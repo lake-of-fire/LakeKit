@@ -119,7 +119,6 @@ public struct StorePrompt: View {
                 }
             } else {
                 ScrollView { promptContent }
-                    .fixedSize(horizontal: false, vertical: true)
             }
         }
         .background(.ultraThinMaterial)
