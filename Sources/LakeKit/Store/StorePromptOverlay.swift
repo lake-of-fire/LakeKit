@@ -82,37 +82,45 @@ public struct StorePrompt: View {
         }
     }
 
-    private var overlayPrompt: some View {
-        ScrollView {
-            VStack(alignment: .center, spacing: 12) {
-                VStack(alignment: .center, spacing: 5) {
-                    Text("Preview".uppercased())
-                        .font(.caption)
-                        .bold()
-                        .foregroundColor(.secondary)
-                    Text(headlineText)
-                        .font(.headline)
-                        .bold()
-                        .multilineTextAlignment(.center)
-                        .lineLimit(9001)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                
-                actions
-
-                Text(bodyText)
-                    .font(.footnote)
+    private var promptContent: some View {
+        VStack(alignment: .center, spacing: 12) {
+            VStack(alignment: .center, spacing: 5) {
+                Text("Preview".uppercased())
+                    .font(.caption)
+                    .bold()
+                    .foregroundColor(.secondary)
+                Text(headlineText)
+                    .font(.headline)
+                    .bold()
+                    .multilineTextAlignment(.center)
+                    .lineLimit(9001)
+                    .fixedSize(horizontal: false, vertical: true)
             }
-            .multilineTextAlignment(.center)
-#if os(iOS)
-            .buttonBorderShape(.capsule)
-#endif
-            .frame(maxWidth: maxWidth)
-            .padding(8)
-            
-            // TODO: button for importing progress from other apps
+
+            actions
+
+            Text(bodyText)
+                .font(.footnote)
         }
-        .fixedSize(horizontal: false, vertical: true)
+        .multilineTextAlignment(.center)
+#if os(iOS)
+        .buttonBorderShape(.capsule)
+#endif
+        .frame(maxWidth: maxWidth)
+        .padding(8)
+    }
+
+    private var overlayPrompt: some View {
+        Group {
+            if #available(iOS 16, macOS 13, *) {
+                ViewThatFits(in: .vertical) {
+                    promptContent.fixedSize(horizontal: false, vertical: true)
+                    ScrollView { promptContent }
+                }
+            } else {
+                ScrollView { promptContent }
+            }
+        }
         .background(.ultraThinMaterial)
         .cornerRadius(12)
         .overlay(
@@ -202,7 +210,6 @@ public struct StorePromptOverlayModifier: ViewModifier {
                             .opacity(hasOverlayAppeared ? 1 : 0)
                             .allowsHitTesting(hasOverlayAppeared)
                     }
-                    .scrollDisabledIfAvailable(isOverlayPresented)
                 }
             }
     }
