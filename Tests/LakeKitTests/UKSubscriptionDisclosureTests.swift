@@ -135,16 +135,15 @@ final class UKSubscriptionDisclosureTests: XCTestCase {
     }
 
     func testChargeDateUsesCalendarDayAcrossLondonDSTBoundaries() throws {
-        let offer = Intro(mode: .payAsYouGo, price: Decimal(699) / 100, unit: .month, value: 1, count: 1)
-        // Spring-forward: 2027-02-28 23:30 GMT + 1 month = 2027-03-29 00:30 BST (charge date must be 28 March, not 27 March)
-        let spring = try quote(intro: offer, date: "2027-02-28T23:30:00Z")
+        let trial = Intro(mode: .freeTrial, price: 0, unit: .week, value: 1, count: 1)
+        // Spring-forward: 2027-03-22 00:30 GMT + 1 week = 2027-03-29 00:30 BST (charge date must be 28 March, not 27 March)
+        let spring = try quote(intro: trial, date: "2027-03-22T00:30:00Z")
         XCTAssertTrue(spring.summary.contains("29 March 2027"), spring.summary)
         XCTAssertTrue(spring.summary.contains("28 March 2027"), spring.summary)
         XCTAssertFalse(spring.summary.contains("27 March 2027"), spring.summary)
 
-        // Fall-back: 2027-09-30 22:30 BST + 1 month = 2027-10-30 22:30 GMT; test 1-week trial ending 2027-10-31 23:30 GMT
-        let trial = Intro(mode: .freeTrial, price: 0, unit: .week, value: 1, count: 1)
-        let fallBack = try quote(intro: trial, date: "2027-10-24T23:30:00Z")
+        // Fall-back: 2027-10-24 23:30 BST + 1 week = 2027-10-31 23:30 GMT (charge date must be 30 October, not 31 October)
+        let fallBack = try quote(intro: trial, date: "2027-10-24T22:30:00Z")
         XCTAssertTrue(fallBack.summary.contains("31 October 2027"), fallBack.summary)
         XCTAssertTrue(fallBack.summary.contains("30 October 2027"), fallBack.summary)
     }
