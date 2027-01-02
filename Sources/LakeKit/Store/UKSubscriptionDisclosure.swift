@@ -163,7 +163,10 @@ struct UKSubscriptionDisclosure: Equatable, Sendable {
         formatter.timeZone = uk
         formatter.dateFormat = "d MMMM yyyy"
         let duration = "\(offer.value) \(unit)\(offer.value == 1 ? "" : "s")"
+        guard let charge = calendar.date(byAdding: .day, value: -1, to: end) else {
+            throw DisclosureError.unsupportedOffer
+        }
         return (duration, formatter.string(from: now), formatter.string(from: end),
-                formatter.string(from: end.addingTimeInterval(-86400)), window)
+                formatter.string(from: charge), window)
     }
 }

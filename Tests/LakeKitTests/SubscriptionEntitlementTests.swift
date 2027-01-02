@@ -2291,40 +2291,6 @@ final class SubscriptionEntitlementTests: XCTestCase {
         XCTAssertTrue(started)
     }
 
-}
-
-private enum FixtureError: LocalizedError {
-    case offline
-    var errorDescription: String? { "Fixture StoreKit connection failed." }
-}
-
-/// One-shot rendezvous: event order is controlled by continuations, never scheduler delays.
-@MainActor
-private final class TestFlag {
-    var value = false
-
-    func set() {
-        value = true
-    }
-}
-
-@MainActor
-private final class EntitlementTestGate<Value: Sendable> {
-    private var value: Value?
-    private var continuations: [CheckedContinuation<Value, Never>] = []
-
-    func wait() async -> Value {
-        if let value { return value }
-        return await withCheckedContinuation { continuations.append($0) }
-    }
-
-    func open(_ value: Value) {
-        precondition(self.value == nil, "A test gate can only be opened once")
-        self.value = value
-        for continuation in continuations { continuation.resume(returning: value) }
-        continuations = []
-    }
-
     @MainActor
     func testPurchaseStateObserversCannotReenterDuringAdmissionOrCompletion() async {
         await withModel { model in
@@ -2433,4 +2399,37 @@ private final class EntitlementTestGate<Value: Sendable> {
         await model.reconcileEntitlements()
     }
 
+}
+
+private enum FixtureError: LocalizedError {
+    case offline
+    var errorDescription: String? { "Fixture StoreKit connection failed." }
+}
+
+/// One-shot rendezvous: event order is controlled by continuations, never scheduler delays.
+@MainActor
+private final class TestFlag {
+    var value = false
+
+    func set() {
+        value = true
+    }
+}
+
+@MainActor
+private final class EntitlementTestGate<Value: Sendable> {
+    private var value: Value?
+    private var continuations: [CheckedContinuation<Value, Never>] = []
+
+    func wait() async -> Value {
+        if let value { return value }
+        return await withCheckedContinuation { continuations.append($0) }
+    }
+
+    func open(_ value: Value) {
+        precondition(self.value == nil, "A test gate can only be opened once")
+        self.value = value
+        for continuation in continuations { continuation.resume(returning: value) }
+        continuations = []
+    }
 }
